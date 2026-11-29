@@ -1,10 +1,11 @@
 import https from 'https';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { decryptSecret, hashSecret } from './connection-secrets';
 import { sendAudio, sendMedia, sendMenu, sendPixCopyButton, sendText, sendVoiceNote } from './provider';
 import { dispatchRemotionRender } from '../../lib/remotion/dispatch';
 import { createSyncedCaptionBlocks } from '../../lib/lyric-video/sync-lyrics';
-import { appendChatMessage } from './chat-history';
+import { appendChatMessage, messagesFor } from './chat-history';
+import { evaluateStory, storyField, STORY_INVITE } from './story-agent.mjs';
 
 const valueAt=(data,path)=>path.split('.').reduce((value,key)=>value?.[key],data);
 const asText=value=>value==null?'':typeof value==='string'?value:JSON.stringify(value);
@@ -273,6 +274,106 @@ async function sendFlowVoice(db,flow,lead,connection,node){
   return updated;
 }
 
+const storyCheckpoint = lead => lead.order_context?.flow_execution;
+const storyChat = (lead, message) => [...messagesFor(lead),message].slice(-120);
+async function updateStoryLead(db,lead,order_context,status=lead.status){
+  const updated_at=new Date(Math.max(Date.now(),Date.parse(lead.updated_at)+1||0)).toISOString();
+  const {data,error}=await db.from('leads').update({order_context,status,updated_at})
+    .eq('id',lead.id).eq('owner_id',lead.owner_id).eq('connection_id',lead.connection_id)
+    .eq('status',lead.status).eq('updated_at',lead.updated_at).select().maybeSingle();
+  if(error)throw error;
+  return data;
+}
+
+export async function receiveStoryMessage({db,lead,connection,text,messageId,messages:batch}){
+  const entries=(batch||[{text,messageId}]).filter(item=>String(item.text||'').trim())
+    .map(item=>({id:String(item.messageId||randomUUID()),direction:'in',type:'text',text:String(item.text).trim(),created_at:new Date().toISOString(),story_agent:true}));
+  if(!entries.length)return {waiting:true,reason:'story_requires_text'};
+  const read=async()=>{
+    const {data,error}=await db.from('leads').select('*').eq('id',lead.id)
+      .eq('owner_id',connection.owner_id).eq('connection_id',connection.id).maybeSingle();
+    if(error)throw error;
+    return data;
+  };
+  const original=storyCheckpoint(lead);
+  const sameCard=row=>row&&row.status==='waiting_response'&&storyCheckpoint(row)?.story_run_id===original.story_run_id;
+  let id=entries.at(-1).id;
+  let snapshot;
+  for(let attempt=0;attempt<8;attempt++){
+    const current=attempt===0?lead:await read();
+    if(!sameCard(current))return {ignored:true,reason:'story_card_changed'};
+    const execution=storyCheckpoint(current);
+    const messages=execution.story_messages||[];
+    const seen=new Set([...messages.map(item=>item.id),...(current.order_context.chat_messages||[])
+      .filter(item=>item.story_agent).map(item=>item.id)]);
+    const fresh=entries.filter(entry=>{if(seen.has(entry.id))return false;seen.add(entry.id);return true;});
+    if(!fresh.length){
+      if(messages.at(-1)?.id!==id||execution.story_evaluated_id===id)return {ignored:true,reason:'duplicate_story_message'};
+      snapshot=current;
+      break;
+    }
+    id=fresh.at(-1).id;
+    snapshot=await updateStoryLead(db,current,{...current.order_context,last_message:fresh.at(-1).text,
+      chat_messages:[...messagesFor(current),...fresh].slice(-120),
+      flow_execution:{...execution,story_messages:[...messages,...fresh.map(({id,text})=>({id,text}))]}});
+    if(snapshot)break;
+  }
+  if(!snapshot)throw new Error('Não foi possível registrar a mensagem da história.');
+  // Absorve mensagens em sequência e descarta a avaliação se chegarem novas partes.
+  await wait(4000);
+  const latest=await read();
+  if(!sameCard(latest)||storyCheckpoint(latest).story_messages?.at(-1)?.id!==id||storyCheckpoint(latest).story_evaluated_id===id)return {waiting:true,reason:'story_superseded'};
+  const execution=storyCheckpoint(latest);
+  const {data:flow,error}=await db.from('flows').select('*').eq('id',execution.flow_id)
+    .eq('owner_id',latest.owner_id).eq('status','active').maybeSingle();
+  if(error)throw error;
+  const node=flow?.nodes?.find(item=>item.id===execution.story_node_id&&item.data?.kind==='storyAgent');
+  if(!node)return {waiting:true,reason:'story_flow_unavailable'};
+  assertExecutionScope(flow,latest,connection);
+  const key=(await credentialsFor(db,flow.id,flow.owner_id)).gpt||process.env.OPENAI_API_KEY;
+  const decision=await evaluateStory({key,messages:execution.story_messages,lastQuestion:execution.story_question});
+  // A gravação do balão da pergunta anterior pode mudar updated_at sem
+  // invalidar a avaliação. Releia e reaplique sem sobrescrever esse histórico.
+  const claimDecision=async(build,status)=>{
+    for(let attempt=0;attempt<5;attempt++){
+      const current=await read();
+      if(!sameCard(current))return null;
+      const checkpoint=storyCheckpoint(current);
+      if(checkpoint.story_messages?.at(-1)?.id!==id||checkpoint.story_evaluated_id===id)return null;
+      const claimed=await updateStoryLead(db,current,build(current.order_context,checkpoint),status);
+      if(claimed)return claimed;
+    }
+    throw new Error('Não foi possível salvar a decisão do agente de história.');
+  };
+  if(decision.action==='finish'){
+    const field=storyField(node.data?.config?.saveTo);
+    const claimed=await claimDecision(context=>({...context,story:decision.story,
+      flow_data:{...context.flow_data,[field]:decision.story},flow_execution:null}),'in_progress');
+    if(!claimed)return {waiting:true,reason:'story_superseded'};
+    return executeFlow({db,flow,lead:claimed,connection,resumeAfterId:node.id});
+  }
+  const question=decision.action==='ask'?decision.question:null;
+  const claimed=await claimDecision((context,checkpoint)=>({...context,flow_execution:{...checkpoint,
+    story_evaluated_id:id,...(question?{story_question:question}:{})}}));
+  if(!claimed)return {waiting:true,reason:'story_superseded'};
+  if(question){
+    try{await sendText(connection,latest.phone,question);}
+    catch(error){
+      const current=await read();
+      if(sameCard(current)&&storyCheckpoint(current).story_evaluated_id===id&&storyCheckpoint(current).story_messages?.at(-1)?.id===id){
+        await updateStoryLead(db,current,{...current.order_context,flow_execution:{...storyCheckpoint(current),story_evaluated_id:null,story_question:execution.story_question||null}});
+      }
+      throw error;
+    }
+    const entry={id:randomUUID(),direction:'out',type:'text',text:question,created_at:new Date().toISOString()};
+    for(let attempt=0;attempt<5;attempt++){
+      const current=await read();
+      if(!sameCard(current)||await updateStoryLead(db,current,{...current.order_context,chat_messages:storyChat(current,entry)}))break;
+    }
+  }
+  return {waiting:true,reason:'story_collecting'};
+}
+
 export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,resumeHandle=null,startAtId=null,audios=[]}){
   assertExecutionScope(flow,lead,connection);
   if(lead.status==='timed_out')return {completed:false,reason:'execution_timed_out'};
@@ -290,6 +391,15 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
     if(kind==='wait'){if(config.preMessage)await sendText(connection,currentLead.phone,render(config.preMessage,variables));const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,wait_node_id:node.id}};await db.from('leads').update({status:'waiting_response',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true};}
     if(kind==='delay'){const resumeAt=new Date(Date.now()+delayMilliseconds(config)).toISOString();const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,delay_node_id:node.id,resume_at:resumeAt}};await db.from('leads').update({status:'waiting_delay',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true,resume_at:resumeAt};}
     if(kind==='ai'){const result=await runAi(db,flow,currentLead,connection,node,variables);currentLead=result.lead;variables={...result.variables,kie:{...(result.variables.kie||{}),audios:readyAudios}};}
+    if(kind==='storyAgent'){
+      const text=render(config.preMessage||STORY_INVITE,variables);
+      await sendText(connection,currentLead.phone,text);
+      currentLead=await appendChatMessage(db,currentLead,{direction:'out',type:'text',text});
+      const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,
+        story_node_id:node.id,story_run_id:randomUUID(),story_messages:[]}};
+      if(!await updateStoryLead(db,currentLead,context,'waiting_response'))throw new Error('Não foi possível iniciar a coleta da história.');
+      return {waiting:true,reason:'story_collecting'};
+    }
     if(kind==='messageAgent'){const result=await runMessageAgent(db,flow,currentLead,connection,node);currentLead=result.lead;variables={...result.variables,kie:{...(result.variables.kie||{}),audios:readyAudios}};}
     if(kind==='pixCopyPaste'){const result=await runPixCopyPaste(db,flow,currentLead,connection,node,variables);if(result.waiting)return {waiting:true,reason:'payment_required'};currentLead=result.lead;variables={...result.variables,kie:{...(result.variables.kie||{}),audios:readyAudios}};}
     if(kind==='paymentConfirmed'){if(!variables.paid){const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,payment_node_id:node.id}};await db.from('leads').update({status:'waiting_payment',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id).eq('owner_id',currentLead.owner_id).eq('connection_id',connection.id);return {waiting:true,reason:'payment_required'};}if(config.message){await sendText(connection,currentLead.phone,render(config.message,variables));}}

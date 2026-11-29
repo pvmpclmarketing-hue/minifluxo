@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'crypto';
 import { after, NextResponse } from 'next/server';
 import { adminClient } from '../../supabase';
-import { executeFlow, resolveMenuChoice } from '../../flow-engine';
+import { executeFlow, receiveStoryMessage, resolveMenuChoice } from '../../flow-engine';
 import { appendChatMessage } from '../../chat-history';
 
 export const runtime = 'nodejs';
@@ -98,7 +98,7 @@ async function trackDeliveryStatus(db,connection,status){
   return {tracked:true,lead_id:updatedLead.id,status:receivedStatus,flow_resumed:true,result};
 }
 
-async function resumeMessage(db, connection, message, contact) {
+async function resumeMessage(db, connection, message, contact, sameSenderBatch) {
   const phone = String(message?.from || contact?.wa_id || '').replace(/\D/g, '');
   const text = incomingText(message);
   if (!phone) return { ignored: true, reason: 'message_without_phone' };
@@ -133,6 +133,13 @@ async function resumeMessage(db, connection, message, contact) {
   // marcador legível no chat quando a mensagem não tem corpo textual.
   const messageType = String(message?.type || 'text');
   const messageText = text || `[${messageType} recebido]`;
+  if(latest.status==='waiting_response'&&latest.order_context?.flow_execution?.story_node_id){
+    const messages=sameSenderBatch.filter(item=>String(item.type||'text')==='text')
+      .map(item=>({text:incomingText(item),messageId:item.id}));
+    const result=await receiveStoryMessage({db,lead:latest,connection,messages});
+    return {...result,storyBatch:true};
+  }
+  if(message?.id&&latest.order_context?.chat_messages?.some(entry=>entry.id===message.id&&entry.story_agent))return {ignored:true,reason:'duplicate_story_message'};
   const existing=await appendChatMessage(db,latest,{id:message?.id,direction:'in',type:messageType,text:messageText,created_at:message?.timestamp?new Date(Number(message.timestamp)*1000).toISOString():undefined});
   // O timeout serve para impedir novos envios automáticos, mas não pode
   // descartar uma resposta humana ao template aprovado. Ao responder, a
@@ -268,7 +275,15 @@ export async function POST(request) {
         const value = change?.value || {};
         if (phoneNumberId && value.metadata?.phone_number_id && String(value.metadata.phone_number_id) !== phoneNumberId) continue;
         const contact = Array.isArray(value.contacts) ? value.contacts[0] : null;
-        for (const message of Array.isArray(value.messages) ? value.messages : []) results.push(await resumeMessage(db, connection, message, contact));
+        const messages=Array.isArray(value.messages)?value.messages:[];
+        const handled=new Set();
+        for(const [index,message] of messages.entries()){
+          if(handled.has(index))continue;
+          const sameSender=message.from?messages.map((item,i)=>({item,i})).filter(({item,i})=>i>=index&&!handled.has(i)&&item.from===message.from):[{item:message,i:index}];
+          const result=await resumeMessage(db,connection,message,contact,sameSender.map(({item})=>item));
+          if(result?.storyBatch)for(const {i} of sameSender)handled.add(i);
+          results.push(result);
+        }
         for (const status of Array.isArray(value.statuses) ? value.statuses : []) results.push(await trackDeliveryStatus(db, connection, status));
       }
     }

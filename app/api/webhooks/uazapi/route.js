@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { adminClient } from '../../supabase';
 import { hashSecret } from '../../connection-secrets';
-import { executeFlow, resolveMenuChoice } from '../../flow-engine';
+import { executeFlow, receiveStoryMessage, resolveMenuChoice } from '../../flow-engine';
 import { uazConnectionState } from '../../uazapi';
 
 const digits=value=>String(value||'').replace(/\D/g,'');
@@ -36,6 +36,7 @@ export async function POST(request){
   try{
     const body=await request.json();const event=eventName(body);const token=eventToken(body);const instanceName=String(eventInstanceName(body)||'');const phone=phoneFrom(body);const name=contactName(body);const ownMessage=fromMe(body);const interactiveReply=isInteractiveReply(body);const db=adminClient();let connection=null;
     if(token){const result=await db.from('connections').select('*').eq('uazapi_token_hash',hashSecret(token)).maybeSingle();connection=result.data;}
+    const verifiedInstance=Boolean(connection);
     if(!connection&&instanceName){const result=await db.from('connections').select('*').eq('instance_name',instanceName).maybeSingle();connection=result.data;}
     console.info('[uazapi webhook]',{event,hasToken:Boolean(token),instanceName:instanceName||null,connectionMatched:Boolean(connection),hasPhone:Boolean(phone),hasName:Boolean(name),ownMessage,interactiveReply,textPreview:String(messageText(body)||'').slice(0,60),rootKeys:Object.keys(body).slice(0,12),dataKeys:Object.keys(body.data||{}).slice(0,12),chatKeys:Object.keys(body.chat||{}).slice(0,16),messageKeyKeys:Object.keys(body.message?.key||{}).slice(0,16)});
     if(!connection)return NextResponse.json({received:true,ignored:true});
@@ -47,7 +48,17 @@ export async function POST(request){
       db.from('leads').select('*').eq('connection_id',connection.id).in('phone',variants).order('updated_at',{ascending:false}),
       db.from('leads').select('*').eq('connection_id',connection.id).eq('status','waiting_response').order('updated_at',{ascending:false}).limit(100),
     ]);
-    const ownedContacts=contacts.filter(item=>item.owner_id===connection.owner_id);
+    const ownedContacts=(contacts||[]).filter(item=>item.owner_id===connection.owner_id);
+    const data=body.data||body;
+    const incoming=data.message||data.data?.message||{};
+    const storyMessageId=incoming.messageid||incoming.key?.id||data.key?.id||incoming.id||data.messageid;
+    if(storyMessageId&&ownedContacts.some(item=>item.order_context?.chat_messages?.some(entry=>entry.id===String(storyMessageId)&&entry.story_agent)&&!item.order_context?.flow_execution?.story_node_id))return NextResponse.json({received:true,ignored:true,reason:'duplicate_story_message'});
+    const storyLead=ownedContacts.find(item=>item.status==='waiting_response'&&item.order_context?.flow_execution?.story_node_id);
+    if(storyLead){
+      if(!verifiedInstance||event!=='messages'||ownMessage||interactiveReply)return NextResponse.json({received:true,ignored:true});
+      const result=await receiveStoryMessage({db,lead:storyLead,connection,text,messageId:storyMessageId});
+      return NextResponse.json({received:true,result});
+    }
     const exactWaiting=ownedContacts.find(item=>item.status==='waiting_response'&&(item.order_context?.flow_execution?.wait_node_id||item.order_context?.flow_execution?.menu_node_id));
     // A UazAPI pode devolver o mesmo celular com o DDI que não estava presente
     // no disparo. Só usamos os últimos oito dígitos como fallback quando há uma
