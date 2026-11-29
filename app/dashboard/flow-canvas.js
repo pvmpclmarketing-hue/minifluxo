@@ -18,6 +18,7 @@ const blocks = {
   menu: { label:'Menu', icon:'≡', tone:'purple', description:'Mostra opções e segue conforme a escolha', config:{ message:'Escolha uma opção:', choices:[{label:'Opção 1'},{label:'Opção 2'}], saveTo:'menu.escolha', otherPath:true } },
   messageAgent: { label:'Agente de mensagens', icon:'3x', tone:'purple', description:'Cria e envia 3 mensagens personalizadas', config:{ model:'gpt-5.4-mini', saveTo:'mensagens_personalizadas', intro:'Aqui estão as 3 versões das suas mensagens. Escolha a que mais combina com você e copie para enviar junto da música:' } },
   pixCopyPaste: { label:'Gerar PIX copia e cola', icon:'PIX', tone:'emerald', description:'Gera uma cobrança Efi e envia o código Pix', config:{ amount:'49.90', expiration:3600, description:'Pagamento do pedido', saveTo:'pix' } },
+  asaasPix: { label:'Gerar Pix copia e cola · Asaas', icon:'PIX', tone:'emerald', description:'Usa o Asaas do site e espera o pagamento para continuar', config:{ amount:'', expiration:1800, description:'Pagamento do pedido', saveTo:'pix_asaas' } },
   paymentConfirmed: { label:'Pagamento confirmado', icon:'✓', tone:'emerald', description:'Só continua depois da confirmação do pagamento', config:{ message:'Pagamento confirmado. Vou continuar seu pedido.' } },
   purchaseNotification: { label:'Avisar compra feita', icon:'!', tone:'yellow', description:'Envia um aviso para o seu WhatsApp', config:{ message:'Compra Feita' } },
   kie: { label:'Gerar musica', icon:'K', tone:'pink', description:'Envia pedido para Kie.ai', config:{ model:'Suno V5', style:'', instrumental:false, credential:'Chave do fluxo' } },
@@ -64,6 +65,7 @@ function summary(data) {
   if(data.kind==='messageAgent') return 'Envia 3 versões: emocional, natural e surpresa';
   if(data.kind==='menu') return `${(c.choices||[]).length} opções para o cliente escolher`;
   if(data.kind==='pixCopyPaste') return `PIX de R$ ${c.amount || '0,00'} | copia e cola`;
+  if(data.kind==='asaasPix') return c.amount?`Asaas · R$ ${c.amount} · aguarda pagamento`:'Asaas · configure o valor';
   if(data.kind==='paymentConfirmed') return 'Aguarda webhook de pagamento aprovado';
   if(data.kind==='purchaseNotification') return `Envia “${c.message || 'Compra Feita'}” para +55 22 99895-1446`;
   if(data.kind==='kie') return `Modelo: ${c.model || 'Suno'} | briefing do site`;
@@ -138,6 +140,14 @@ function ConfigModal({ node, credentials, onClose, onSave }) {
     {kind==='voice' && <><p className={styles.note}>Este card envia o arquivo como balão de mensagem de voz (PTT), com aparência de áudio gravado na hora — não como anexo comum. Para compatibilidade com WhatsApp, use OGG codificado em Opus, mono, de até 16 MB. Arquivos MP3 não são convertidos automaticamente.</p><Field label="Áudio de voz"><input type="file" accept="audio/ogg,.ogg" onChange={e=>uploadVoice(e.target.files?.[0])} disabled={uploading}/></Field><p className={styles.note}>{uploading?'Enviando arquivo...':config.fileName?`Arquivo selecionado: ${config.fileName}`:'Formato: OGG/Opus (mono), até 16 MB.'}</p>{uploadError&&<p className={styles.error}>{uploadError}</p>}<Field label="Campo para registrar o envio"><input value={config.saveTo||'voice'} onChange={e=>set('saveTo',e.target.value)} placeholder="voice"/></Field></>}
     {kind==='condition' && <><Field label="Regra logica"><select value={config.match||'all'} onChange={e=>set('match',e.target.value)}><option value="all">Todas as condicoes (E)</option><option value="any">Qualquer condicao (OU)</option></select></Field><Field label="Campo / variavel"><input value={config.field||''} onChange={e=>set('field',e.target.value)} placeholder="pix.validado"/></Field><div className={styles.two}><Field label="Operador"><select value={config.operator||'igual a'} onChange={e=>set('operator',e.target.value)}><option>igual a</option><option>contem</option><option>existe</option><option>maior que</option></select></Field><Field label="Valor"><input value={config.value||''} onChange={e=>set('value',e.target.value)} placeholder="true"/></Field></div></>}
     {kind==='start' && <Field label="Gatilho"><select value={config.trigger||'manual'} onChange={e=>set('trigger',e.target.value)}><option value="manual">Manual</option><option value="site">Pedido vindo do site</option><option value="payment">Pagamento aprovado</option></select></Field>}
+    {kind==='asaasPix' && <>
+      <p className={styles.note}>Usa a integração Asaas do site. Envia apenas o código Pix em uma mensagem e só segue após a confirmação da cobrança.</p>
+      <Field label="Valor da cobrança (R$)"><input inputMode="decimal" value={config.amount||''} onChange={e=>set('amount',e.target.value)} placeholder="Ex.: 19,90"/></Field>
+      <Field label="Validade do Pix (segundos)"><input type="number" min="300" max="3600" value={config.expiration??1800} onChange={e=>set('expiration',Number(e.target.value))}/></Field>
+      <Field label="Descrição da cobrança"><input maxLength={80} value={config.description??'Pagamento do pedido'} onChange={e=>set('description',e.target.value)}/></Field>
+      <Field label="Campo para salvar o Pix"><input maxLength={64} value={config.saveTo??'pix_asaas'} onChange={e=>set('saveTo',e.target.value)} placeholder="pix_asaas"/></Field>
+      <p className={styles.note}>O código fica disponível em <code>{'{flow_data.'+(config.saveTo||'pix_asaas')+'.copia_e_cola}'}</code>.</p>
+    </>}
     {kind==='generateLyric' && <>
       <p className={styles.note}>Gera a letra em português brasileiro, salva para os próximos cards (incluindo a Kie) e não envia mensagem ao lead.</p>
       {[

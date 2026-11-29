@@ -6,8 +6,9 @@ import { dispatchRemotionRender } from '../../lib/remotion/dispatch';
 import { createSyncedCaptionBlocks } from '../../lib/lyric-video/sync-lyrics';
 import { appendChatMessage, messagesFor } from './chat-history';
 import { evaluateStory, storyField, STORY_INVITE } from './story-agent.mjs';
-import { generateLyric, lyricInputs, lyricRevisionInputs, reviseLyric, saveWaitReply, withGeneratedLyric, withRevisedLyric } from './lyric-agent.mjs';
+import { flowField, generateLyric, lyricInputs, lyricRevisionInputs, reviseLyric, saveWaitReply, withGeneratedLyric, withRevisedLyric } from './lyric-agent.mjs';
 import { assertAudioDeliveryMode, usesViewOnce } from './audio-delivery.mjs';
+import { asaasPixReference, createSiteAsaasPix, parsePixCents } from './asaas-flow-pix.mjs';
 
 const valueAt=(data,path)=>path.split('.').reduce((value,key)=>value?.[key],data);
 const asText=value=>value==null?'':typeof value==='string'?value:JSON.stringify(value);
@@ -288,6 +289,43 @@ async function updateStoryLead(db,lead,order_context,status=lead.status){
   return data;
 }
 
+async function runAsaasPix(db,flow,lead,connection,node,variables){
+  const config=node.data?.config||{};
+  const context=lead.order_context||{};
+  const charge=context.asaas_flow_pix;
+  const sameCard=charge?.flow_id===flow.id&&charge?.node_id===node.id;
+  if(sameCard&&charge.state==='paid')return {lead};
+  if(sameCard&&charge.state==='pending'){
+    if(Date.parse(charge.expires_at)<=Date.now())throw new Error('Pix Asaas expirado. Inicie uma nova execução para emitir outra cobrança.');
+    if(!charge.sent_at){
+      await sendText(connection,lead.phone,charge.payload);
+      await updateStoryLead(db,lead,{...context,asaas_flow_pix:{...charge,sent_at:new Date().toISOString()}});
+    }
+    return {waiting:true};
+  }
+  if(sameCard&&charge.state==='creating'&&Date.now()-Date.parse(charge.created_at)<60000)return {waiting:true};
+  if(charge?.state==='pending')throw new Error('Já existe um Pix Asaas pendente nesta execução.');
+  const amount=parsePixCents(render(config.amount||'',variables));
+  if(!amount)throw new Error('Configure um valor positivo em reais, com até duas casas decimais, no card Pix Asaas.');
+  const expiration=Math.max(300,Math.min(3600,Math.floor(Number(config.expiration)||1800)));
+  const {data:integration,error}=await db.from('site_integrations').select('integration_key').eq('owner_id',flow.owner_id).maybeSingle();
+  if(error)throw error;
+  if(!integration?.integration_key||!process.env.PAYMENT_WEBHOOK_SECRET)throw new Error('Vincule esta conta à integração do site antes de usar o Pix Asaas.');
+  const now=Date.now();
+  const reserved={state:'creating',flow_id:flow.id,node_id:node.id,save_to:flowField(config.saveTo)||'pix_asaas',reference:asaasPixReference(lead.id,randomUUID()),amount_cents:amount,expiration,description:render(config.description||'Pagamento do pedido',variables).slice(0,80),created_at:new Date(now).toISOString()};
+  const reservation=await updateStoryLead(db,lead,{...context,asaas_flow_pix:reserved});
+  if(!reservation)return {waiting:true};
+  const qr=await createSiteAsaasPix({secret:process.env.PAYMENT_WEBHOOK_SECRET,integrationKey:integration.integration_key,charge:reserved});
+  const pending={...reserved,state:'pending',qr_id:qr.qr_id,payload:qr.payload,expires_at:new Date(now+expiration*1000).toISOString()};
+  const value={copia_e_cola:qr.payload,qr_id:qr.qr_id,valor:(amount/100).toFixed(2),expires_at:pending.expires_at,status:'pending'};
+  const stored={...reservation.order_context,asaas_flow_pix:pending,flow_data:{...context.flow_data,[reserved.save_to]:value},flow_execution:{flow_id:flow.id,asaas_pix_node_id:node.id}};
+  const waiting=await updateStoryLead(db,reservation,stored,'waiting_payment');
+  if(!waiting)throw new Error('Pix Asaas: não foi possível vincular a cobrança ao fluxo. O código não foi enviado.');
+  await sendText(connection,waiting.phone,qr.payload);
+  await updateStoryLead(db,waiting,{...stored,asaas_flow_pix:{...pending,sent_at:new Date().toISOString()}});
+  return {waiting:true};
+}
+
 export async function receiveStoryMessage({db,lead,connection,text,messageId,messages:batch}){
   const entries=(batch||[{text,messageId}]).filter(item=>String(item.text||'').trim())
     .map(item=>({id:String(item.messageId||randomUUID()),direction:'in',type:'text',text:String(item.text).trim(),created_at:new Date().toISOString(),story_agent:true}));
@@ -431,6 +469,10 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
     }
     if(kind==='messageAgent'){const result=await runMessageAgent(db,flow,currentLead,connection,node);currentLead=result.lead;variables={...result.variables,kie:{...(result.variables.kie||{}),audios:readyAudios}};}
     if(kind==='pixCopyPaste'){const result=await runPixCopyPaste(db,flow,currentLead,connection,node,variables);if(result.waiting)return {waiting:true,reason:'payment_required'};currentLead=result.lead;variables={...result.variables,kie:{...(result.variables.kie||{}),audios:readyAudios}};}
+    if(kind==='asaasPix'){
+      const result=await runAsaasPix(db,flow,currentLead,connection,node,variables);
+      if(result.waiting)return {waiting:true,reason:'asaas_payment_required'};
+    }
     if(kind==='paymentConfirmed'){if(!variables.paid){const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,payment_node_id:node.id}};await db.from('leads').update({status:'waiting_payment',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id).eq('owner_id',currentLead.owner_id).eq('connection_id',connection.id);return {waiting:true,reason:'payment_required'};}if(config.message){await sendText(connection,currentLead.phone,render(config.message,variables));}}
     if(kind==='purchaseNotification'){const notice=render(config.message||'Compra Feita',variables).trim()||'Compra Feita';await sendText(connection,PURCHASE_NOTIFICATION_PHONE,notice);}
     if(kind==='condition'){const matched=conditionMatches(config,variables);node=nextNode(nodes,edges,node.id,matched?'true':'false');if(!node)return {completed:false,reason:matched?'condition_true_path_missing':'condition_false_path_missing'};continue;}

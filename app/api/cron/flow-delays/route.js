@@ -5,6 +5,7 @@ import { sendTemplate } from '../../provider';
 import { appendChatMessage } from '../../chat-history';
 import { paymentTemplate, recoveryTemplate, remarketingTemplate } from '../../whatsapp-templates';
 import { resolveSiteDispatchConnection, resolveSiteFlowConfig } from '../../site-connection';
+import { resumeAsaasFlowPayment } from '../../asaas-flow-resume';
 
 export async function POST(request) {
   // Em instalações antigas o segredo exclusivo do cron pode não existir. O
@@ -36,6 +37,13 @@ export async function POST(request) {
   const now = Date.now();
   const timeoutHours = Math.max(1, Number(process.env.FLOW_EXECUTION_TIMEOUT_HOURS || 24));
   const timeoutAt = new Date(now - timeoutHours * 60 * 60 * 1000).toISOString();
+  const {data:asaasPaid,error:asaasError}=await db.from('leads').select('*').in('status',['waiting_payment','timed_out'])
+    .eq('order_context->asaas_flow_pix->>state','paid').not('order_context->flow_execution->>asaas_pix_node_id','is',null).order('updated_at').limit(10);
+  if(asaasError)console.error('[asaas flow cron] lookup failed',asaasError.message);
+  for(const item of asaasPaid||[]){
+    try { await resumeAsaasFlowPayment(db,item); }
+    catch(error){ console.error('[asaas flow cron] resume failed',{leadId:item.id,error:error.message}); }
+  }
   // Estas etapas deveriam avançar sem uma nova ação do cliente. Se ficarem presas,
   // encerramos somente esta execução para que ela nunca volte a enviar mensagens depois.
   const { data: expired, error: expireError } = await db.from('leads').update({ status: 'timed_out', updated_at: new Date().toISOString() }).in('status', ['in_progress', 'generating', 'generating_video', 'delivering', 'delivery_failed', 'waiting_response', 'waiting_payment', 'waiting_pix', 'waiting_delay', 'waiting_media_delivery']).lt('updated_at', timeoutAt).select('id');
