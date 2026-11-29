@@ -8,7 +8,7 @@ import { appendChatMessage, messagesFor } from './chat-history';
 import { evaluateStory, storyField, STORY_INVITE } from './story-agent.mjs';
 import { flowField, generateLyric, lyricInputs, lyricRevisionInputs, reviseLyric, saveWaitReply, withGeneratedLyric, withRevisedLyric } from './lyric-agent.mjs';
 import { assertAudioDeliveryMode, usesViewOnce } from './audio-delivery.mjs';
-import { asaasPixReference, createSiteAsaasPix, parsePixCents } from './asaas-flow-pix.mjs';
+import { asaasPixReference, createSiteAsaasPix, hasVerifiedAsaasPayment, parsePixCents } from './asaas-flow-pix.mjs';
 
 const valueAt=(data,path)=>path.split('.').reduce((value,key)=>value?.[key],data);
 const asText=value=>value==null?'':typeof value==='string'?value:JSON.stringify(value);
@@ -472,6 +472,18 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
     if(kind==='asaasPix'){
       const result=await runAsaasPix(db,flow,currentLead,connection,node,variables);
       if(result.waiting)return {waiting:true,reason:'asaas_payment_required'};
+    }
+    if(kind==='asaasPaymentConfirmed'){
+      if(!hasVerifiedAsaasPayment(currentLead,flow.id)){
+        throw new Error('Pagamento confirmado · Asaas: conecte este card depois de Gerar Pix copia e cola · Asaas e aguarde a confirmação do pagamento.');
+      }
+      const message=render(config.message||'',variables).trim();
+      if(message){
+        const result=await sendText(connection,currentLead.phone,message);
+        const messageId=result?.messages?.[0]?.id||result?.data?.messages?.[0]?.id||result?.messageid||result?.id;
+        currentLead=await appendChatMessage(db,currentLead,{id:messageId,direction:'out',type:'text',text:message});
+        variables=variablesFor(currentLead,{audios:readyAudios});
+      }
     }
     if(kind==='paymentConfirmed'){if(!variables.paid){const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,payment_node_id:node.id}};await db.from('leads').update({status:'waiting_payment',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id).eq('owner_id',currentLead.owner_id).eq('connection_id',connection.id);return {waiting:true,reason:'payment_required'};}if(config.message){await sendText(connection,currentLead.phone,render(config.message,variables));}}
     if(kind==='purchaseNotification'){const notice=render(config.message||'Compra Feita',variables).trim()||'Compra Feita';await sendText(connection,PURCHASE_NOTIFICATION_PHONE,notice);}

@@ -19,6 +19,7 @@ const blocks = {
   messageAgent: { label:'Agente de mensagens', icon:'3x', tone:'purple', description:'Cria e envia 3 mensagens personalizadas', config:{ model:'gpt-5.4-mini', saveTo:'mensagens_personalizadas', intro:'Aqui estão as 3 versões das suas mensagens. Escolha a que mais combina com você e copie para enviar junto da música:' } },
   pixCopyPaste: { label:'Gerar PIX copia e cola', icon:'PIX', tone:'emerald', description:'Gera uma cobrança Efi e envia o código Pix', config:{ amount:'49.90', expiration:3600, description:'Pagamento do pedido', saveTo:'pix' } },
   asaasPix: { label:'Gerar Pix copia e cola · Asaas', icon:'PIX', tone:'emerald', description:'Usa o Asaas do site e espera o pagamento para continuar', config:{ amount:'', expiration:1800, description:'Pagamento do pedido', saveTo:'pix_asaas' } },
+  asaasPaymentConfirmed: { label:'Pagamento confirmado · Asaas', icon:'✓', tone:'emerald', description:'Confere o Pix Asaas do fluxo e envia uma confirmação opcional', config:{ message:'' } },
   paymentConfirmed: { label:'Pagamento confirmado', icon:'✓', tone:'emerald', description:'Só continua depois da confirmação do pagamento', config:{ message:'Pagamento confirmado. Vou continuar seu pedido.' } },
   purchaseNotification: { label:'Avisar compra feita', icon:'!', tone:'yellow', description:'Envia um aviso para o seu WhatsApp', config:{ message:'Compra Feita' } },
   kie: { label:'Gerar musica', icon:'K', tone:'pink', description:'Envia pedido para Kie.ai', config:{ model:'Suno V5', style:'', instrumental:false, credential:'Chave do fluxo' } },
@@ -66,6 +67,7 @@ function summary(data) {
   if(data.kind==='menu') return `${(c.choices||[]).length} opções para o cliente escolher`;
   if(data.kind==='pixCopyPaste') return `PIX de R$ ${c.amount || '0,00'} | copia e cola`;
   if(data.kind==='asaasPix') return c.amount?`Asaas · R$ ${c.amount} · aguarda pagamento`:'Asaas · configure o valor';
+  if(data.kind==='asaasPaymentConfirmed') return String(c.message||'').trim()?'Valida o Pix Asaas e envia confirmação':'Só prossegue com Pix Asaas confirmado';
   if(data.kind==='paymentConfirmed') return 'Aguarda webhook de pagamento aprovado';
   if(data.kind==='purchaseNotification') return `Envia “${c.message || 'Compra Feita'}” para +55 22 99895-1446`;
   if(data.kind==='kie') return `Modelo: ${c.model || 'Suno'} | briefing do site`;
@@ -147,6 +149,11 @@ function ConfigModal({ node, credentials, onClose, onSave }) {
       <Field label="Descrição da cobrança"><input maxLength={80} value={config.description??'Pagamento do pedido'} onChange={e=>set('description',e.target.value)}/></Field>
       <Field label="Campo para salvar o Pix"><input maxLength={64} value={config.saveTo??'pix_asaas'} onChange={e=>set('saveTo',e.target.value)} placeholder="pix_asaas"/></Field>
       <p className={styles.note}>O código fica disponível em <code>{'{flow_data.'+(config.saveTo||'pix_asaas')+'.copia_e_cola}'}</code>.</p>
+    </>}
+    {kind==='asaasPaymentConfirmed' && <>
+      <p className={styles.note}>Conecte este card após <b>Gerar Pix copia e cola · Asaas</b>. O card de Pix já aguarda o webhook; este só deixa o fluxo continuar se aquele pagamento tiver sido confirmado. Não cria outra cobrança.</p>
+      <Field label="Mensagem de confirmação (opcional)"><textarea value={config.message||''} onChange={e=>set('message',e.target.value)} placeholder="Pagamento confirmado! Vou continuar seu pedido."/></Field>
+      <p className={styles.note}>Em branco, segue sem enviar mensagem.</p>
     </>}
     {kind==='generateLyric' && <>
       <p className={styles.note}>Gera a letra em português brasileiro, salva para os próximos cards (incluindo a Kie) e não envia mensagem ao lead.</p>

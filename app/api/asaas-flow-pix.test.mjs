@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { asaasPixReceiptMatches, asaasPixReference, createSiteAsaasPix, leadIdFromAsaasReference, parsePixCents } from './asaas-flow-pix.mjs';
+import { asaasPixReceiptMatches, asaasPixReference, asaasReceiptProof, createSiteAsaasPix, hasVerifiedAsaasPayment, leadIdFromAsaasReference, parsePixCents } from './asaas-flow-pix.mjs';
 
 const lead='8b722980-ae56-4fe8-95bf-520daa783be0';
 const reference=asaasPixReference(lead,'97b72b50-eb51-41dc-98a4-27e7e93f6a58');
@@ -38,4 +38,21 @@ test('emite Pix usando a função do site com autorização interna e valida o r
   assert.equal(result.payload,payload);
   await assert.rejects(createSiteAsaasPix({...base,fetcher:async()=>Response.json({qr_id:'qr_1',payload:'inválido'})}),/código Pix válido/);
   await assert.rejects(createSiteAsaasPix({...base,fetcher:async()=>new Response(null,{status:503})}),/HTTP 503/);
+});
+
+test('o card de confirmação só libera um comprovante assinado deste lead, conta e fluxo',()=>{
+  const identity={id:lead,owner_id:'conta'};
+  const paid={...charge,state:'paid',flow_id:'fluxo-a',node_id:'gerar-pix',payment_id:payment.id};
+  const secret='teste-local';
+  paid.receipt_proof=asaasReceiptProof(identity,paid,secret);
+  const item={...identity,order_context:{paid:true,asaas_flow_pix:paid}};
+  assert.equal(hasVerifiedAsaasPayment(item,'fluxo-a',secret),true);
+  assert.equal(hasVerifiedAsaasPayment(item,'fluxo-b',secret),false);
+  assert.equal(hasVerifiedAsaasPayment(item,'fluxo-a',''),false);
+  assert.equal(hasVerifiedAsaasPayment(item,'fluxo-a','outra-chave'),false);
+  assert.equal(hasVerifiedAsaasPayment({...item,id:'outro-lead'},'fluxo-a',secret),false);
+  assert.equal(hasVerifiedAsaasPayment({...item,owner_id:'outra-conta'},'fluxo-a',secret),false);
+  assert.equal(hasVerifiedAsaasPayment({...item,order_context:{paid:true,payment_provider:'efi'}},'fluxo-a',secret),false);
+  assert.equal(hasVerifiedAsaasPayment({...item,order_context:{paid:true,asaas_flow_pix:{...paid,state:'pending'}}},'fluxo-a',secret),false);
+  assert.equal(hasVerifiedAsaasPayment({...item,order_context:{paid:true,asaas_flow_pix:{...paid,amount_cents:100}}},'fluxo-a',secret),false);
 });

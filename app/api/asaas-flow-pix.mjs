@@ -1,3 +1,5 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
 export const ASAAS_SITE_PROJECT = 'mywafaatlssiphxecuej';
 export const ASAAS_FLOW_PREFIX = 'mfpx:';
 const id = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -28,6 +30,20 @@ export function asaasPixReceiptMatches(charge, payment) {
     && charge.qr_id === payment.pixQrCodeId
     && (!payment.externalReference || charge.reference === payment.externalReference)
     && parsePixCents(payment.value) === charge.amount_cents;
+}
+
+export function asaasReceiptProof(lead,charge,secret=process.env.PAYMENT_WEBHOOK_SECRET) {
+  return createHmac('sha256',secret||'')
+    .update(JSON.stringify(['asaas-flow-paid-v1',lead.id,lead.owner_id,charge.flow_id,charge.node_id,charge.reference,charge.qr_id,charge.amount_cents,charge.payment_id]))
+    .digest('hex');
+}
+
+export function hasVerifiedAsaasPayment(lead,flowId,secret=process.env.PAYMENT_WEBHOOK_SECRET) {
+  const context=lead?.order_context;
+  const charge=context?.asaas_flow_pix;
+  if(!secret||context?.paid!==true||charge?.state!=='paid'||!flowId||charge.flow_id!==flowId||
+    !/^[a-f0-9]{64}$/.test(charge.receipt_proof||''))return false;
+  return timingSafeEqual(Buffer.from(charge.receipt_proof,'hex'),Buffer.from(asaasReceiptProof(lead,charge,secret),'hex'));
 }
 
 export async function createSiteAsaasPix({secret,integrationKey,charge,fetcher=fetch}) {

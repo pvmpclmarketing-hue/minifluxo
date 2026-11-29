@@ -1,8 +1,9 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import { executeFlow } from './flow-engine';
 import { sendTemplate } from './provider';
 import { messagesFor } from './chat-history';
 import { paymentTemplate } from './whatsapp-templates';
+import { hasVerifiedAsaasPayment } from './asaas-flow-pix.mjs';
 
 export function relaySecretMatches(value) {
   const key=process.env.PAYMENT_WEBHOOK_SECRET;
@@ -11,19 +12,12 @@ export function relaySecretMatches(value) {
   return expected.length>0&&actual.length===expected.length&&timingSafeEqual(actual,expected);
 }
 
-export function asaasReceiptProof(lead,charge) {
-  return createHmac('sha256',process.env.PAYMENT_WEBHOOK_SECRET||'')
-    .update(JSON.stringify(['asaas-flow-paid-v1',lead.id,lead.owner_id,charge.flow_id,charge.node_id,charge.reference,charge.qr_id,charge.amount_cents,charge.payment_id]))
-    .digest('hex');
-}
-
 export async function resumeAsaasFlowPayment(db,lead) {
   const context=lead.order_context||{};
   const charge=context.asaas_flow_pix;
   const execution=context.flow_execution||{};
-  if(!['waiting_payment','timed_out'].includes(lead.status)||!context.paid||charge?.state!=='paid'||execution.asaas_pix_node_id!==charge.node_id||execution.flow_id!==charge.flow_id)return false;
-  if(!process.env.PAYMENT_WEBHOOK_SECRET||!/^[a-f0-9]{64}$/.test(charge.receipt_proof||'')||
-    !timingSafeEqual(Buffer.from(charge.receipt_proof,'hex'),Buffer.from(asaasReceiptProof(lead,charge),'hex')))return false;
+  if(!['waiting_payment','timed_out'].includes(lead.status)||!hasVerifiedAsaasPayment(lead,execution.flow_id)||
+    execution.asaas_pix_node_id!==charge.node_id)return false;
   const [{data:flow,error:flowError},{data:connection,error:connectionError}]=await Promise.all([
     db.from('flows').select('*').eq('id',charge.flow_id).eq('owner_id',lead.owner_id).eq('status','active').maybeSingle(),
     db.from('connections').select('*').eq('id',lead.connection_id).eq('owner_id',lead.owner_id).eq('status','connected').maybeSingle(),
