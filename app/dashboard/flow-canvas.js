@@ -11,6 +11,7 @@ const blocks = {
   message: { label:'Mensagem', icon:'M', tone:'blue', description:'Envia texto no WhatsApp', config:{ message:'Ola, recebi seu pedido. Envie o comprovante do Pix para continuar.' } },
   wait: { label:'Aguardar resposta', icon:'W', tone:'orange', description:'So continua quando o cliente responder', config:{ field:'comprovante', preMessage:'' } },
   storyAgent: { label:'Agente de história', icon:'✎', tone:'purple', description:'Reúne a história do lead e só avança quando ela estiver completa', config:{ saveTo:'historia_musica', preMessage:'' } },
+  generateLyric: { label:'Gerar letra da música', icon:'♫', tone:'purple', description:'Combina o nome e a história e salva a letra sem enviá-la ao lead', config:{ honoreeField:'nome_homenageado', storyField:'historia_musica', saveTo:'letra_musica', style:'' } },
   delay: { label:'Delay estrategico', icon:'T', tone:'orange', description:'Espera um tempo e segue automaticamente', config:{ duration:5, unit:'minutos' } },
   ai: { label:'Bloco de IA', icon:'IA', tone:'green', description:'Analisa dados e comprovantes', config:{ model:'gpt-4.1-mini', prompt:'Responda ao cliente com clareza e cordialidade.', saveTo:'ai.response', autoSend:true, understandImage:true, understandPdf:true, identifyReceipt:true } },
   menu: { label:'Menu', icon:'≡', tone:'purple', description:'Mostra opções e segue conforme a escolha', config:{ message:'Escolha uma opção:', choices:[{label:'Opção 1'},{label:'Opção 2'}], saveTo:'menu.escolha', otherPath:true } },
@@ -70,6 +71,7 @@ function summary(data) {
   if(data.kind==='voice') return c.fileName ? `Áudio de voz: ${c.fileName}` : 'Carregue um áudio OGG/Opus para enviar como voz';
   if(data.kind==='wait') return `Espera resposta | salva: ${c.field || '-'}`;
   if(data.kind==='storyAgent') return `GPT-6 Luna | salva: ${c.saveTo || 'historia_musica'}`;
+  if(data.kind==='generateLyric') return `GPT-6 Luna | salva: ${c.saveTo || 'letra_musica'}`;
   if(data.kind==='delay') {
     const duration=Number(c.duration)||5;
     const unit=c.unit||'minutos';
@@ -134,7 +136,18 @@ function ConfigModal({ node, credentials, onClose, onSave }) {
     {kind==='voice' && <><p className={styles.note}>Este card envia o arquivo como balão de mensagem de voz (PTT), com aparência de áudio gravado na hora — não como anexo comum. Para compatibilidade com WhatsApp, use OGG codificado em Opus, mono, de até 16 MB. Arquivos MP3 não são convertidos automaticamente.</p><Field label="Áudio de voz"><input type="file" accept="audio/ogg,.ogg" onChange={e=>uploadVoice(e.target.files?.[0])} disabled={uploading}/></Field><p className={styles.note}>{uploading?'Enviando arquivo...':config.fileName?`Arquivo selecionado: ${config.fileName}`:'Formato: OGG/Opus (mono), até 16 MB.'}</p>{uploadError&&<p className={styles.error}>{uploadError}</p>}<Field label="Campo para registrar o envio"><input value={config.saveTo||'voice'} onChange={e=>set('saveTo',e.target.value)} placeholder="voice"/></Field></>}
     {kind==='condition' && <><Field label="Regra logica"><select value={config.match||'all'} onChange={e=>set('match',e.target.value)}><option value="all">Todas as condicoes (E)</option><option value="any">Qualquer condicao (OU)</option></select></Field><Field label="Campo / variavel"><input value={config.field||''} onChange={e=>set('field',e.target.value)} placeholder="pix.validado"/></Field><div className={styles.two}><Field label="Operador"><select value={config.operator||'igual a'} onChange={e=>set('operator',e.target.value)}><option>igual a</option><option>contem</option><option>existe</option><option>maior que</option></select></Field><Field label="Valor"><input value={config.value||''} onChange={e=>set('value',e.target.value)} placeholder="true"/></Field></div></>}
     {kind==='start' && <Field label="Gatilho"><select value={config.trigger||'manual'} onChange={e=>set('trigger',e.target.value)}><option value="manual">Manual</option><option value="site">Pedido vindo do site</option><option value="payment">Pagamento aprovado</option></select></Field>}
-  </div><div className={styles.modalFooter}><button className={styles.secondary} onClick={onClose}>Fechar</button><button className={styles.primary} onClick={()=>onSave(config,['ai','messageAgent','storyAgent'].includes(kind)?{gptKey:apiKey}:kind==='kie'?{kieKey:apiKey}:{})}>Salvar configuracao</button></div></section></div>;
+    {kind==='generateLyric' && <>
+      <p className={styles.note}>Gera a letra em português brasileiro, salva para os próximos cards (incluindo a Kie) e não envia mensagem ao lead.</p>
+      {[
+        ['honoreeField','Campo do nome do homenageado','nome_homenageado'],
+        ['storyField','Campo da história','historia_musica'],
+        ['saveTo','Campo para salvar a letra','letra_musica'],
+      ].map(([key,label,fallback])=><Field key={key} label={label}><input value={config[key]??fallback} placeholder={fallback} maxLength={64} pattern="[a-zA-Z_][a-zA-Z0-9_]{0,63}" onChange={e=>set(key,e.target.value)}/></Field>)}
+      <p className={styles.note}>Use letras sem acento, números e sublinhado. A letra pode ser usada como <code>{'{flow_data.'+(config.saveTo||'letra_musica')+'}'}</code>.</p>
+      <Field label="Estilo musical (opcional)"><input value={config.style||''} maxLength={100} onChange={e=>set('style',e.target.value)} placeholder="Ex.: sertanejo romântico"/></Field>
+      <Field label={credentials.gptConfigured?'Nova chave GPT (opcional)':'Chave GPT (se ainda não cadastrada)'}><input type="password" value={apiKey} onChange={e=>setApiKey(e.target.value)} autoComplete="new-password"/></Field>
+    </>}
+  </div><div className={styles.modalFooter}><button className={styles.secondary} onClick={onClose}>Fechar</button><button className={styles.primary} onClick={()=>onSave(config,['ai','messageAgent','storyAgent','generateLyric'].includes(kind)?{gptKey:apiKey}:kind==='kie'?{kieKey:apiKey}:{})}>Salvar configuracao</button></div></section></div>;
 }
 
 export default function FlowCanvas({ flow }) {

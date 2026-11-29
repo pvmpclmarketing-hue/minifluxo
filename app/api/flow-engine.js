@@ -6,6 +6,7 @@ import { dispatchRemotionRender } from '../../lib/remotion/dispatch';
 import { createSyncedCaptionBlocks } from '../../lib/lyric-video/sync-lyrics';
 import { appendChatMessage, messagesFor } from './chat-history';
 import { evaluateStory, storyField, STORY_INVITE } from './story-agent.mjs';
+import { generateLyric, lyricInputs, saveWaitReply, withGeneratedLyric } from './lyric-agent.mjs';
 
 const valueAt=(data,path)=>path.split('.').reduce((value,key)=>value?.[key],data);
 const asText=value=>value==null?'':typeof value==='string'?value:JSON.stringify(value);
@@ -378,6 +379,17 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
   assertExecutionScope(flow,lead,connection);
   if(lead.status==='timed_out')return {completed:false,reason:'execution_timed_out'};
   const nodes=Array.isArray(flow.nodes)?flow.nodes:[];const edges=Array.isArray(flow.edges)?flow.edges:[];if(!nodes.length)return {completed:false,reason:'empty_flow'};
+  if(resumeAfterId&&lead.order_context?.flow_execution?.wait_node_id===resumeAfterId){
+    const waitNode=nodes.find(item=>item.id===resumeAfterId&&item.data?.kind==='wait');
+    if(waitNode){
+      const context=saveWaitReply(lead.order_context,waitNode.data.config?.field);
+      if(context!==lead.order_context){
+        const saved=await updateStoryLead(db,lead,context);
+        if(!saved)throw new Error('Não foi possível salvar a resposta antes de continuar.');
+        lead=saved;
+      }
+    }
+  }
   // A retomada por Pix chega sem o argumento `audios`. Para músicas geradas
   // pela Kie, elas já foram persistidas no contexto pelo callback; usá-las
   // aqui evita que o card de lyric video pare após o pagamento confirmado.
@@ -391,6 +403,17 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
     if(kind==='wait'){if(config.preMessage)await sendText(connection,currentLead.phone,render(config.preMessage,variables));const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,wait_node_id:node.id}};await db.from('leads').update({status:'waiting_response',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true};}
     if(kind==='delay'){const resumeAt=new Date(Date.now()+delayMilliseconds(config)).toISOString();const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,delay_node_id:node.id,resume_at:resumeAt}};await db.from('leads').update({status:'waiting_delay',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true,resume_at:resumeAt};}
     if(kind==='ai'){const result=await runAi(db,flow,currentLead,connection,node,variables);currentLead=result.lead;variables={...result.variables,kie:{...(result.variables.kie||{}),audios:readyAudios}};}
+    if(kind==='generateLyric'){
+      const context=currentLead.order_context||{};
+      if(currentLead.kie_task_id||context.generation?.lyric_hash)throw new Error('Gerar letra: este pedido já iniciou a geração de música.');
+      const input=lyricInputs(context,config);
+      const key=(await credentialsFor(db,flow.id,flow.owner_id)).gpt||process.env.OPENAI_API_KEY;
+      const lyric=await generateLyric({key,input});
+      const saved=await updateStoryLead(db,currentLead,withGeneratedLyric(context,config.saveTo,lyric));
+      if(!saved)throw new Error('Não foi possível salvar a letra antes de continuar.');
+      currentLead=saved;
+      variables=variablesFor(currentLead,{audios:readyAudios});
+    }
     if(kind==='storyAgent'){
       const text=render(config.preMessage||STORY_INVITE,variables);
       await sendText(connection,currentLead.phone,text);
