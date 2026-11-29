@@ -500,12 +500,13 @@ export async function receiveStoryMessage({db,lead,connection,text,messageId,mes
   const decision=await evaluateStory({key,messages:execution.story_messages,lastQuestion:execution.story_question});
   // A gravação do balão da pergunta anterior pode mudar updated_at sem
   // invalidar a avaliação. Releia e reaplique sem sobrescrever esse histórico.
-  const claimDecision=async(build,status)=>{
+  const claimDecision=async(build,status,{firstQuestion=false}={})=>{
     for(let attempt=0;attempt<5;attempt++){
       const current=await read();
       if(!sameCard(current))return null;
       const checkpoint=storyCheckpoint(current);
       if(checkpoint.story_messages?.at(-1)?.id!==id||checkpoint.story_evaluated_id===id)return null;
+      if(firstQuestion&&checkpoint.story_question)return null;
       const claimed=await updateStoryLead(db,current,build(current.order_context,checkpoint),status);
       if(claimed)return claimed;
     }
@@ -520,17 +521,12 @@ export async function receiveStoryMessage({db,lead,connection,text,messageId,mes
   }
   const question=decision.action==='ask'?decision.question:null;
   const claimed=await claimDecision((context,checkpoint)=>({...context,flow_execution:{...checkpoint,
-    story_evaluated_id:id,...(question?{story_question:question}:{})}}));
+    story_evaluated_id:id,...(question?{story_question:question}:{})}}),undefined,{firstQuestion:Boolean(question)});
   if(!claimed)return {waiting:true,reason:'story_superseded'};
   if(question){
-    try{await sendText(connection,latest.phone,question);}
-    catch(error){
-      const current=await read();
-      if(sameCard(current)&&storyCheckpoint(current).story_evaluated_id===id&&storyCheckpoint(current).story_messages?.at(-1)?.id===id){
-        await updateStoryLead(db,current,{...current.order_context,flow_execution:{...storyCheckpoint(current),story_evaluated_id:null,story_question:execution.story_question||null}});
-      }
-      throw error;
-    }
+    // A pergunta já foi reservada no banco; repetir o webhook não pode enviar
+    // outra, mesmo se o provedor falhar depois de aceitar a primeira.
+    await sendText(connection,latest.phone,question);
     const entry={id:randomUUID(),direction:'out',type:'text',text:question,created_at:new Date().toISOString()};
     for(let attempt=0;attempt<5;attempt++){
       const current=await read();
