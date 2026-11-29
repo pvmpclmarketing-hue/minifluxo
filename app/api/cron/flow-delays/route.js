@@ -573,8 +573,9 @@ export async function POST(request) {
   const { data: failedDeliveries, error: failedError } = await db.from('leads').select('*').eq('status', 'delivery_failed').limit(25);
   if (failedError) return NextResponse.json({ error: failedError.message }, { status: 500 });
   for (const item of failedDeliveries || []) {
-    const recovery = item.order_context?.delivery_recovery || {};
     const execution = item.order_context?.flow_execution;
+    const revision = execution?.revised_delivery_node_id ? item.order_context?.revised_music : null;
+    const recovery = (revision ? revision.delivery_recovery : item.order_context?.delivery_recovery) || {};
     // Falha permanente de destinatário: só uma correção do telefone no site
     // pode permitir uma nova tentativa. Evita reprocessamento automático.
     if (execution?.reason === 'recipient_not_on_whatsapp') continue;
@@ -587,15 +588,16 @@ export async function POST(request) {
       // A entrega pode ter sido marcada como falha durante uma desconexão e a
       // conexão original ter sido removida. Só migra para o número novo quando
       // existe exatamente uma conexão ativa na mesma conta.
-      if (!connection) {
+      if (!connection && !revision) {
         const { data: activeConnections } = await db.from('connections').select('*').eq('owner_id', item.owner_id).eq('status', 'connected').order('created_at', { ascending: false }).limit(2);
         if ((activeConnections || []).length === 1) connection = activeConnections[0];
       }
       if (!flow || !connection) continue;
       const retryAfterRecreation = !originalConnection && connection.id !== item.connection_id;
       if (Number(recovery.retry_attempts || 0) >= 1 && (!retryAfterRecreation || Number(recovery.recreation_retry_attempts || 0) >= 1)) continue;
-      const values = { connection_id: connection.id, provider: connection.provider, order_context: { ...(item.order_context || {}), delivery_recovery: { ...recovery, retry_attempts: Number(recovery.retry_attempts || 0) + 1, recreation_retry_attempts: Number(recovery.recreation_retry_attempts || 0) + (retryAfterRecreation ? 1 : 0), retried_at: new Date().toISOString() } }, updated_at: new Date().toISOString() };
-      let claim = db.from('leads').update(values).eq('id', item.id).eq('owner_id', item.owner_id).eq('status', 'delivery_failed');
+      const progress = { ...recovery, retry_attempts: Number(recovery.retry_attempts || 0) + 1, recreation_retry_attempts: Number(recovery.recreation_retry_attempts || 0) + (retryAfterRecreation ? 1 : 0), retried_at: new Date().toISOString() };
+      const values = { connection_id: connection.id, provider: connection.provider, order_context: { ...(item.order_context || {}), ...(revision ? { revised_music: { ...revision, delivery_recovery: progress } } : { delivery_recovery: progress }) }, updated_at: new Date().toISOString() };
+      let claim = db.from('leads').update(values).eq('id', item.id).eq('owner_id', item.owner_id).eq('status', 'delivery_failed').eq('updated_at',item.updated_at);
       claim = item.connection_id ? claim.eq('connection_id', item.connection_id) : claim.is('connection_id', null);
       const { data: claimed } = await claim.select().maybeSingle();
       if (!claimed) continue;

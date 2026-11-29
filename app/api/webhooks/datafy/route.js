@@ -57,7 +57,8 @@ async function trackDeliveryStatus(db,connection,status){
     const relationship=context.relationship_dispatch||{};
     return String(execution.template_message_id||'')===messageId
       || String(relationship.message_id||'')===messageId
-      || Object.values(context.delivery?.message_ids||{}).some(value=>String(value?.id||value)===messageId);
+      || Object.values(context.delivery?.message_ids||{}).some(value=>String(value?.id||value)===messageId)
+      || Object.values(context.revised_music?.delivery?.message_ids||{}).some(value=>String(value?.id||value)===messageId);
   });
   if(!lead)return {ignored:true,reason:'flow_message_not_found'};
   const delivery=lead.order_context?.delivery||{};

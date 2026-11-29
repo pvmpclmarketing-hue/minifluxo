@@ -9,6 +9,7 @@ import { evaluateStory, storyField, STORY_INVITE } from './story-agent.mjs';
 import { flowField, generateLyric, lyricInputs, lyricRevisionInputs, reviseLyric, saveWaitReply, withGeneratedLyric, withRevisedLyric } from './lyric-agent.mjs';
 import { assertAudioDeliveryMode, usesViewOnce } from './audio-delivery.mjs';
 import { asaasPixReference, createSiteAsaasPix, hasVerifiedAsaasPayment, parsePixCents } from './asaas-flow-pix.mjs';
+import { buildRevisedMusicPayload, pollRevisedKieTask, readyRevisedTracks, requestRevisedKieTask, revisedLyrics, revisionRequestMatches } from './revised-music.mjs';
 
 const valueAt=(data,path)=>path.split('.').reduce((value,key)=>value?.[key],data);
 const asText=value=>value==null?'':typeof value==='string'?value:JSON.stringify(value);
@@ -29,8 +30,11 @@ function audioUrls(value,found=new Set()){
   if(typeof value==='object'){Object.entries(value).forEach(([key,item])=>{const normalizedKey=key.replace(/[^a-z0-9]/gi,'').toLowerCase();if(normalizedKey==='audiourl'&&typeof item==='string'&&/^https?:\/\//.test(item))found.add(item);else if(item&&typeof item==='object')audioUrls(item,found);});return [...found];}
   return [...found];
 }
-async function saveDeliveryProgress(db,lead,connection,audios,progress,status='delivering'){
-  const orderContext={...(lead.order_context||{}),delivery:{...(lead.order_context?.delivery||{}),audios,sent_indexes:progress.sent_indexes||[],intro_sent:!!progress.intro_sent,message_ids:progress.message_ids||lead.order_context?.delivery?.message_ids||{}}};
+async function saveDeliveryProgress(db,lead,connection,audios,progress,status='delivering',revised=false){
+  const context=lead.order_context||{};
+  const original=revised?context.revised_music?.delivery:context.delivery;
+  const delivery={...original,audios,sent_indexes:progress.sent_indexes||[],intro_sent:!!progress.intro_sent,message_ids:progress.message_ids||original?.message_ids||{}};
+  const orderContext=revised?{...context,revised_music:{...context.revised_music,delivery}}:{...context,delivery};
   const {data,error}=await db.from('leads').update({status,order_context:orderContext,updated_at:new Date().toISOString()}).eq('id',lead.id).eq('owner_id',lead.owner_id).eq('connection_id',connection.id).select().single();if(error)throw error;return data;
 }
 async function completeLead(db,lead,connection,extra={}){
@@ -43,11 +47,11 @@ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function sendAudioConfirmed(connection,phone,audio,index,total,viewOnce){
   let lastError;for(let attempt=1;attempt<=3;attempt+=1){try{console.info('[music delivery] sending track',{track:index+1,attempt});const result=await sendAudio(connection,phone,audio,`Música ${index+1} de ${total}`,{viewOnce});console.info('[music delivery] track accepted',{track:index+1,attempt});return result;}catch(error){lastError=error;console.error('[music delivery] track failed',{track:index+1,attempt,error:error?.message||String(error)});if(attempt<3)await wait(attempt*1500);}}throw lastError;
 }
-async function deliverAudioTracks(db,lead,connection,audios,intro,viewOnce){
+async function deliverAudioTracks(db,lead,connection,audios,intro,viewOnce,revised=false){
   assertAudioDeliveryMode(connection,viewOnce);
-  const saved=lead.order_context?.delivery||{};let currentLead=lead;let sentIndexes=Array.isArray(saved.sent_indexes)?saved.sent_indexes:[];let introSent=!!saved.intro_sent;let messageIds={...(saved.message_ids||{})};
-  if(intro&&!introSent){await sendText(connection,currentLead.phone,intro);introSent=true;currentLead=await saveDeliveryProgress(db,currentLead,connection,audios,{sent_indexes:sentIndexes,intro_sent:introSent,message_ids:messageIds});}
-  const total=Math.min(2,audios.length);for(let index=0;index<total;index+=1){if(sentIndexes.includes(index))continue;const result=await sendAudioConfirmed(connection,currentLead.phone,audios[index],index,total,viewOnce);const messageId=String(result?.messages?.[0]?.id||result?.data?.messages?.[0]?.id||`audio-${index}-${Date.now()}`);messageIds[index]={id:messageId,status:'sent',sent_at:new Date().toISOString()};currentLead=await appendChatMessage(db,currentLead,{id:messageId,direction:'out',type:'audio',url:audios[index],text:`🎵 Música ${index+1} de ${total} enviada${viewOnce?' em visualização única':''}`});sentIndexes=[...sentIndexes,index];currentLead=await saveDeliveryProgress(db,currentLead,connection,audios,{sent_indexes:sentIndexes,intro_sent:introSent,message_ids:messageIds});if(index<total-1)await wait(Number(process.env.AUDIO_SEND_INTERVAL_MS||2000));}
+  const saved=(revised?lead.order_context?.revised_music?.delivery:lead.order_context?.delivery)||{};let currentLead=lead;let sentIndexes=Array.isArray(saved.sent_indexes)?saved.sent_indexes:[];let introSent=!!saved.intro_sent;let messageIds={...(saved.message_ids||{})};
+  if(intro&&!introSent){await sendText(connection,currentLead.phone,intro);introSent=true;currentLead=await saveDeliveryProgress(db,currentLead,connection,audios,{sent_indexes:sentIndexes,intro_sent:introSent,message_ids:messageIds},'delivering',revised);}
+  const total=Math.min(2,audios.length);for(let index=0;index<total;index+=1){if(sentIndexes.includes(index))continue;const result=await sendAudioConfirmed(connection,currentLead.phone,audios[index],index,total,viewOnce);const messageId=String(result?.messages?.[0]?.id||result?.data?.messages?.[0]?.id||`audio-${index}-${Date.now()}`);messageIds[index]={id:messageId,status:'sent',sent_at:new Date().toISOString()};currentLead=await appendChatMessage(db,currentLead,{id:messageId,direction:'out',type:'audio',url:audios[index],text:`🎵 Música${revised?' ajustada':''} ${index+1} de ${total} enviada${viewOnce?' em visualização única':''}`});sentIndexes=[...sentIndexes,index];currentLead=await saveDeliveryProgress(db,currentLead,connection,audios,{sent_indexes:sentIndexes,intro_sent:introSent,message_ids:messageIds},'delivering',revised);if(index<total-1)await wait(Number(process.env.AUDIO_SEND_INTERVAL_MS||2000));}
   return currentLead;
 }
 
@@ -326,6 +330,127 @@ async function runAsaasPix(db,flow,lead,connection,node,variables){
   return {waiting:true};
 }
 
+function revisedOrderId(lead){
+  const linked=lead.order_context?.sourceOrderId;
+  if(linked&&lead.external_order_id&&linked!==lead.external_order_id)return null;
+  return lead.external_order_id||linked||null;
+}
+
+async function startRevisedMusic(db,flow,lead,node,variables){
+  const context=lead.order_context||{};
+  const orderId=revisedOrderId(lead);
+  if(!orderId)throw new Error('Música ajustada: o pedido não está vinculado a esta conversa.');
+  const config=node.data?.config||{};
+  const lyric=revisedLyrics(context,config.lyricField);
+  const previous=context.revised_music;
+  if(revisionRequestMatches(previous,{flowId:flow.id,orderId,nodeId:node.id,field:lyric.field,hash:lyric.hash})&&
+    readyRevisedTracks(context,flow.id,orderId).length===2)return null;
+  if(!['in_progress','delivering'].includes(lead.status))return {waiting:true,reason:'revision_already_claimed'};
+  const key=(await credentialsFor(db,flow.id,flow.owner_id)).kie;
+  if(!key)throw new Error('Cadastre a chave Kie.ai antes de gerar a música ajustada.');
+  const callbackHost=String(process.env.WHATSENTREGAVEL_URL||process.env.VERCEL_PROJECT_PRODUCTION_URL||process.env.VERCEL_URL||'').replace(/^https?:\/\//,'').replace(/\/$/,'');
+  const secret=process.env.KIE_WEBHOOK_SECRET||(process.env.FLOW_SECRETS_KEY?hashSecret(`${process.env.FLOW_SECRETS_KEY}:kie-callback`):'');
+  if(!callbackHost||!secret)throw new Error('Configure a URL e o segredo do callback da Kie.ai.');
+  const quiz=variables.quiz||{};
+  const payload=buildRevisedMusicPayload({lyrics:lyric.text,model:config.model,
+    style:String(config.style||quiz.music_style||quiz.genre||quiz.genre_musical||'música personalizada emocionante'),
+    voice:quiz.voice_gender||quiz.vocal_gender||quiz.genero_voz,
+    title:`Música ajustada para ${quiz.honoree||lead.name}`,
+    callbackUrl:`https://${callbackHost}/api/webhooks/kie?revision=1&secret=${encodeURIComponent(secret)}`,
+  });
+  const revision={status:'submitting',flow_id:flow.id,source_order_id:orderId,node_id:node.id,lyric_field:lyric.field,lyric_hash:lyric.hash,requested_at:new Date().toISOString()};
+  const nextContext={...context,revised_music:revision,flow_execution:{flow_id:flow.id,revised_music_node_id:node.id}};
+  const claimed=await updateStoryLead(db,lead,nextContext,'generating');
+  if(!claimed)return {waiting:true,reason:'revision_already_claimed'};
+  let taskId;
+  try{ taskId=await requestRevisedKieTask({key,payload}); }
+  catch(error){
+    await failRevisedMusic(db,claimed,error.message);
+    throw error;
+  }
+  const saved=await updateStoryLead(db,claimed,{...nextContext,revised_music:{...revision,status:'generating',task_id:taskId}},'generating');
+  if(!saved)throw new Error('Não foi possível salvar a tarefa da música ajustada.');
+  return {waitingKie:true,taskId,revised:true};
+}
+
+async function failRevisedMusic(db,lead,reason){
+  const context=lead.order_context||{};
+  const revision=context.revised_music;
+  if(!revision||lead.status!=='generating')return false;
+  return !!await updateStoryLead(db,lead,{
+    ...context,revised_music:{...revision,status:'failed',failed_at:new Date().toISOString(),error:String(reason).slice(0,300)},
+  },'generation_failed');
+}
+
+export async function finishRevisedMusic({db,lead,task}){
+  const context=lead.order_context||{};
+  const execution=context.flow_execution||{};
+  const revision=context.revised_music;
+  if(lead.status!=='generating'||revision?.status!=='generating'||revision.task_id!==task.taskId||
+    execution.revised_music_node_id!==revision.node_id||execution.flow_id!==revision.flow_id||revision.source_order_id!==revisedOrderId(lead)){
+    return {ignored:true,reason:'revision_scope_mismatch'};
+  }
+  if(task.failed){
+    await failRevisedMusic(db,lead,'A Kie.ai informou falha ao gerar a música ajustada.');
+    return {failed:true};
+  }
+  if(!task.complete)return {waiting:true,reason:'revision_awaiting_two_tracks'};
+  const nextContext={...context,revised_music:{...revision,status:'ready',audios:task.audios,completed_at:new Date().toISOString()}};
+  if(readyRevisedTracks(nextContext,revision.flow_id,revision.source_order_id).length!==2){
+    await failRevisedMusic(db,lead,'A letra ajustada mudou enquanto esta versão era gerada.');
+    return {failed:true,reason:'revision_lyrics_changed'};
+  }
+  const [{data:flow,error:flowError},{data:connection,error:connectionError}]=await Promise.all([
+    db.from('flows').select('*').eq('id',revision.flow_id).eq('owner_id',lead.owner_id).eq('status','active').maybeSingle(),
+    db.from('connections').select('*').eq('id',lead.connection_id).eq('owner_id',lead.owner_id).eq('status','connected').maybeSingle(),
+  ]);
+  if(flowError||connectionError)throw flowError||connectionError;
+  if(!connection||!flow?.nodes?.some(node=>node.id===revision.node_id&&node.data?.kind==='generateRevisedMusic'))return {waiting:true,reason:'revision_flow_or_connection_unavailable'};
+  const claimed=await updateStoryLead(db,lead,nextContext,'in_progress');
+  if(!claimed)return {ignored:true,reason:'revision_already_claimed'};
+  return executeFlow({db,flow,lead:claimed,connection,resumeAfterId:revision.node_id});
+}
+
+async function recoverRevisedMusic(db,lead){
+  const revision=lead.order_context?.revised_music;
+  if(!revision||revision.flow_id!==lead.order_context?.flow_execution?.flow_id)return {ignored:true};
+  const timedOut=Date.now()-Date.parse(revision.requested_at)>30*60*1000;
+  if(!revision.task_id){
+    if(timedOut)await failRevisedMusic(db,lead,'A Kie.ai não devolveu um identificador para a música ajustada.');
+    return {waiting:!timedOut};
+  }
+  const key=(await credentialsFor(db,revision.flow_id,lead.owner_id)).kie;
+  if(!key)throw new Error('A chave Kie.ai desta conta não está configurada.');
+  const task=await pollRevisedKieTask({key,taskId:revision.task_id});
+  if(!task.complete&&!task.failed&&timedOut){
+    await failRevisedMusic(db,lead,'A Kie.ai não finalizou as duas faixas ajustadas no prazo.');
+    return {failed:true};
+  }
+  return finishRevisedMusic({db,lead,task});
+}
+
+async function deliverRevisedMusic(db,flow,lead,connection,node,variables){
+  const context=lead.order_context||{};
+  const audios=readyRevisedTracks(context,flow.id,revisedOrderId(lead));
+  if(audios.length!==2)throw new Error('Entrega ajustada: não há duas faixas prontas para a letra ajustada atual.');
+  const config=node.data?.config||{};
+  const viewOnce=config.viewOnce===true;
+  assertAudioDeliveryMode(connection,viewOnce);
+  const intro=render(config.intro??'Sua música ajustada ficou pronta! Aqui estão as duas versões.',variables).trim();
+  const claimed=await updateStoryLead(db,lead,{...context,flow_execution:{flow_id:flow.id,revised_delivery_node_id:node.id}},'delivering');
+  if(!claimed)return null;
+  try{
+    const sent=await deliverAudioTracks(db,claimed,connection,audios,intro,viewOnce,true);
+    return await updateStoryLead(db,sent,{...sent.order_context,flow_execution:null},'in_progress');
+  }catch(error){
+    const {error:saveError}=await db.from('leads').update({status:'delivery_failed',updated_at:new Date().toISOString()})
+      .eq('id',claimed.id).eq('owner_id',claimed.owner_id).eq('connection_id',connection.id).eq('status','delivering')
+      .eq('order_context->flow_execution->>revised_delivery_node_id',node.id);
+    if(saveError)throw saveError;
+    throw error;
+  }
+}
+
 export async function receiveStoryMessage({db,lead,connection,text,messageId,messages:batch}){
   const entries=(batch||[{text,messageId}]).filter(item=>String(item.text||'').trim())
     .map(item=>({id:String(item.messageId||randomUUID()),direction:'in',type:'text',text:String(item.text).trim(),created_at:new Date().toISOString(),story_agent:true}));
@@ -488,6 +613,18 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
     if(kind==='paymentConfirmed'){if(!variables.paid){const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,payment_node_id:node.id}};await db.from('leads').update({status:'waiting_payment',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id).eq('owner_id',currentLead.owner_id).eq('connection_id',connection.id);return {waiting:true,reason:'payment_required'};}if(config.message){await sendText(connection,currentLead.phone,render(config.message,variables));}}
     if(kind==='purchaseNotification'){const notice=render(config.message||'Compra Feita',variables).trim()||'Compra Feita';await sendText(connection,PURCHASE_NOTIFICATION_PHONE,notice);}
     if(kind==='condition'){const matched=conditionMatches(config,variables);node=nextNode(nodes,edges,node.id,matched?'true':'false');if(!node)return {completed:false,reason:matched?'condition_true_path_missing':'condition_false_path_missing'};continue;}
+    if(kind==='generateRevisedMusic'){
+      if(!variables.paid)throw new Error('Música ajustada: confirme o pagamento do pedido antes de gerar.');
+      const result=await startRevisedMusic(db,flow,currentLead,node,variables);
+      if(result)return result;
+    }
+    if(kind==='deliverRevisedMusic'){
+      if(!variables.paid)throw new Error('Música ajustada: confirme o pagamento do pedido antes de entregar.');
+      const sent=await deliverRevisedMusic(db,flow,currentLead,connection,node,variables);
+      if(!sent)return {waiting:true,reason:'revision_delivery_already_claimed'};
+      currentLead=sent;
+      variables=variablesFor(currentLead,{audios:readyAudios});
+    }
     if(kind==='kie'){if(readyAudios.length){node=nextNode(nodes,edges,node.id);continue;}if(!variables.paid){await db.from('leads').update({status:'waiting_pix',updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true,reason:'payment_required'};}return startKie(db,flow,currentLead,node,variables);}
     if(kind==='lyricVideo'){const result=await startLyricVideo(db,flow,currentLead,node,readyAudios);if(result.waitingLyricVideo)return {waiting:true,reason:'lyric_video_rendering',lyric_video_order_ids:result.lyricVideo?.order_ids||null};currentLead=result.lead;variables=variablesFor(currentLead,{audios:readyAudios});}
     if(kind==='media'){
@@ -545,6 +682,7 @@ async function latestKieAudios(db,flow,lead){
 export async function recoverKieGeneration({db,lead}){
   if(lead.status!=='generating')return {waiting:true,reason:'not_generating'};
   const execution=lead.order_context?.flow_execution;
+  if(execution?.revised_music_node_id)return recoverRevisedMusic(db,lead);
   if(!execution?.flow_id||!execution.kie_node_id)return {waiting:true,reason:'invalid_execution'};
   const [{data:flow},{data:connection}]=await Promise.all([
     db.from('flows').select('*').eq('id',execution.flow_id).eq('owner_id',lead.owner_id).eq('status','active').maybeSingle(),
@@ -611,6 +749,11 @@ export async function recoverKieGeneration({db,lead}){
 export async function retryKieDelivery({db,flow,lead,connection,assumeFirstTrackDelivered=false}){
   assertExecutionScope(flow,lead,connection);
   if(lead.status!=='delivery_failed')throw new Error('Somente entregas que falharam podem ser reenviadas.');
+  const revisedNodeId=lead.order_context?.flow_execution?.revised_delivery_node_id;
+  if(revisedNodeId){
+    if(!flow.nodes?.some(node=>node.id===revisedNodeId&&node.data?.kind==='deliverRevisedMusic'))throw new Error('O card de entrega ajustada não está mais no fluxo.');
+    return executeFlow({db,flow,lead,connection,startAtId:revisedNodeId});
+  }
   const audios=await latestKieAudios(db,flow,lead);if(audios.length<2)throw new Error('A Kie.ai ainda não disponibilizou as duas faixas para reenvio.');
   const savedIndexes=Array.isArray(lead.order_context?.delivery?.sent_indexes)?lead.order_context.delivery.sent_indexes:[];const context={...(lead.order_context||{}),kie_audios:audios,delivery:{...(lead.order_context?.delivery||{}),audios,sent_indexes:savedIndexes.length||!assumeFirstTrackDelivered?savedIndexes:[0],intro_sent:lead.order_context?.delivery?.intro_sent||assumeFirstTrackDelivered}};const {data:claimed,error}=await db.from('leads').update({status:'delivering',order_context:context,updated_at:new Date().toISOString()}).eq('id',lead.id).eq('owner_id',lead.owner_id).eq('connection_id',connection.id).eq('status','delivery_failed').select().single();if(error)throw error;
   try{return await executeFlow({db,flow,lead:claimed,connection,resumeAfterId:context.flow_execution?.kie_node_id,audios});}

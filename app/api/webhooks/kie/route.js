@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 import { adminClient } from '../../supabase';
 import { hashSecret } from '../../connection-secrets';
-import { executeFlow } from '../../flow-engine';
+import { executeFlow, finishRevisedMusic } from '../../flow-engine';
+import { revisedKieResult } from '../../revised-music.mjs';
 
 function audioUrls(value, found = new Set()) {
   if (!value) return [...found];
@@ -28,6 +29,16 @@ export async function POST(request) {
     const secret = callbackSecret();
     if (!secret || (url.searchParams.get('secret') !== secret && request.headers.get('x-kie-signature') !== secret)) return new NextResponse(null, { status: 401 });
     const body = await request.json();
+    if (url.searchParams.get('revision') === '1') {
+      const task = revisedKieResult(body);
+      if (!task.taskId) return NextResponse.json({ received: true, ignored: true, reason: 'missing_revision_task_id' });
+      const { data: revisionLead, error: lookupError } = await db.from('leads').select('*')
+        .eq('order_context->revised_music->>task_id', task.taskId).eq('status', 'generating').maybeSingle();
+      if (lookupError) throw lookupError;
+      if (!revisionLead) return NextResponse.json({ received: true, ignored: true });
+      const result = await finishRevisedMusic({ db, lead: revisionLead, task });
+      return NextResponse.json({ received: true, ...result });
+    }
     const taskId = body.task_id || body.taskId || body.data?.task_id || body.data?.taskId;
     if (!taskId) return NextResponse.json({ received: true, ignored: true, reason: 'missing_task_id' });
     const urls = audioUrls(body).slice(0, 2);

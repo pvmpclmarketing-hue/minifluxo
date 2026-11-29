@@ -23,11 +23,13 @@ const blocks = {
   paymentConfirmed: { label:'Pagamento confirmado', icon:'✓', tone:'emerald', description:'Só continua depois da confirmação do pagamento', config:{ message:'Pagamento confirmado. Vou continuar seu pedido.' } },
   purchaseNotification: { label:'Avisar compra feita', icon:'!', tone:'yellow', description:'Envia um aviso para o seu WhatsApp', config:{ message:'Compra Feita' } },
   kie: { label:'Gerar musica', icon:'K', tone:'pink', description:'Envia pedido para Kie.ai', config:{ model:'Suno V5', style:'', instrumental:false, credential:'Chave do fluxo' } },
+  generateRevisedMusic: { label:'Gerar música com letra ajustada', icon:'K', tone:'pink', description:'Cria duas novas faixas na Kie com a letra revisada', config:{ model:'V6', style:'', lyricField:'' } },
   lyricVideo: { label:'Gerar 2 lyric videos', icon:'▶', tone:'pink', description:'Cria e entrega as duas versões completas da música', config:{ introText:'' } },
   media: { label:'Enviar foto ou vídeo', icon:'▣', tone:'yellow', description:'Envia uma mídia pelo WhatsApp', config:{ mediaUrl:'', mediaType:'', fileName:'', caption:'', saveTo:'media' } },
   voice: { label:'Enviar áudio como voz', icon:'♫', tone:'teal', description:'Envia um áudio como mensagem de voz gravada', config:{ audioUrl:'', fileName:'', saveTo:'voice' } },
   condition: { label:'Condicional', icon:'?', tone:'cyan', description:'Direciona conforme uma regra', config:{ field:'pix.validado', operator:'igual a', value:'true', match:'all' } },
   deliver: { label:'Entrega gerada', icon:'OK', tone:'teal', description:'Envia as 2 musicas geradas no fluxo', config:{ intro:'Sua musica esta pronta! Vou enviar as duas faixas em audio.', tracks:2, viewOnce:false } },
+  deliverRevisedMusic: { label:'Entregar música ajustada', icon:'OK', tone:'teal', description:'Envia somente as duas faixas da revisão', config:{ intro:'Sua música ajustada ficou pronta! Aqui estão as duas versões.', viewOnce:false } },
   previewDeliver: { label:'Enviar musica da previa', icon:'PV', tone:'teal', description:'Entrega a musica que o cliente ouviu no site', config:{ intro:'Sua musica esta pronta! Vou enviar as duas faixas da sua previa em audio.', tracks:2 } }
 };
 
@@ -71,6 +73,8 @@ function summary(data) {
   if(data.kind==='paymentConfirmed') return 'Aguarda webhook de pagamento aprovado';
   if(data.kind==='purchaseNotification') return `Envia “${c.message || 'Compra Feita'}” para +55 22 99895-1446`;
   if(data.kind==='kie') return `Modelo: ${c.model || 'Suno'} | briefing do site`;
+  if(data.kind==='generateRevisedMusic') return `Suno ${c.model||'V6'} · letra ajustada`;
+  if(data.kind==='deliverRevisedMusic') return c.viewOnce===true?'2 faixas ajustadas · visualização única':'Entrega 2 faixas ajustadas';
   if(data.kind==='lyricVideo') return '2 faixas Kie completas | fundo romântico | letra sincronizada';
   if(data.kind==='media') return c.fileName ? `${c.mediaType==='video'?'Vídeo':'Foto'}: ${c.fileName}` : 'Carregue uma foto ou vídeo para enviar';
   if(data.kind==='voice') return c.fileName ? `Áudio de voz: ${c.fileName}` : 'Carregue um áudio OGG/Opus para enviar como voz';
@@ -174,7 +178,19 @@ function ConfigModal({ node, credentials, onClose, onSave }) {
       <p className={styles.note}>Resultado: <code>{'{flow_data.'+(config.saveTo||'letra_ajustada')+'}'}</code>. Use nomes de campo sem espaços ou acentos. Se o áudio ainda não foi gerado, a Kie recebe a letra ajustada; o card não recria áudio que já existe.</p>
       <Field label={credentials.gptConfigured?'Nova chave GPT (opcional)':'Chave GPT (se ainda não cadastrada)'}><input type="password" value={apiKey} onChange={e=>setApiKey(e.target.value)} autoComplete="new-password"/></Field>
     </>}
-  </div><div className={styles.modalFooter}><button className={styles.secondary} onClick={onClose}>Fechar</button><button className={styles.primary} onClick={()=>onSave(config,['ai','messageAgent','storyAgent','generateLyric','reviseLyric'].includes(kind)?{gptKey:apiKey}:kind==='kie'?{kieKey:apiKey}:{})}>Salvar configuracao</button></div></section></div>;
+    {kind==='generateRevisedMusic' && <>
+      <p className={styles.note}>Use depois de Ajustar letra da música e confirmar o pagamento. Consome a letra revisada, gera duas faixas novas e aguarda a Kie.ai. Não reaproveita o áudio original.</p>
+      <Field label="Campo da letra ajustada (opcional)"><input value={config.lyricField||''} maxLength={64} onChange={e=>set('lyricField',e.target.value)} placeholder="Automático: letra_ajustada ou o campo salvo pelo card de ajuste"/></Field>
+      <Field label="Modelo"><select value={config.model||'V6'} onChange={e=>set('model',e.target.value)}><option value="V6">Suno V6</option><option value="V6_MINI">Suno V6 Mini</option><option value="V6_WILD">Suno V6 Wild</option></select></Field>
+      <Field label="Estilo musical (opcional)"><input value={config.style||''} onChange={e=>set('style',e.target.value)} placeholder="Se vazio, usa o estilo do pedido"/></Field>
+      <Field label={credentials.kieConfigured?'Nova chave Kie.ai (opcional)':'Chave Kie.ai (se ainda não cadastrada)'}><input type="password" value={apiKey} onChange={e=>setApiKey(e.target.value)} autoComplete="new-password"/></Field>
+    </>}
+    {kind==='deliverRevisedMusic' && <>
+      <p className={styles.note}>Use depois de Gerar música com letra ajustada. Envia somente as duas novas faixas desta revisão, sem reenviar a música original.</p>
+      <Field label="Mensagem antes dos áudios (opcional)"><textarea value={config.intro??''} onChange={e=>set('intro',e.target.value)}/></Field>
+      <label><input type="checkbox" checked={config.viewOnce===true} onChange={e=>set('viewOnce',e.target.checked)}/> Enviar como visualização única (somente UazAPI)</label>
+    </>}
+  </div><div className={styles.modalFooter}><button className={styles.secondary} onClick={onClose}>Fechar</button><button className={styles.primary} onClick={()=>onSave(config,['ai','messageAgent','storyAgent','generateLyric','reviseLyric'].includes(kind)?{gptKey:apiKey}:['kie','generateRevisedMusic'].includes(kind)?{kieKey:apiKey}:{})}>Salvar configuracao</button></div></section></div>;
 }
 
 export default function FlowCanvas({ flow }) {
