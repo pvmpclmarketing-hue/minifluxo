@@ -6,7 +6,7 @@ import { dispatchRemotionRender } from '../../lib/remotion/dispatch';
 import { createSyncedCaptionBlocks } from '../../lib/lyric-video/sync-lyrics';
 import { appendChatMessage, messagesFor } from './chat-history';
 import { evaluateStory, storyField, STORY_INVITE } from './story-agent.mjs';
-import { generateLyric, lyricInputs, saveWaitReply, withGeneratedLyric } from './lyric-agent.mjs';
+import { generateLyric, lyricInputs, lyricRevisionInputs, reviseLyric, saveWaitReply, withGeneratedLyric, withRevisedLyric } from './lyric-agent.mjs';
 import { assertAudioDeliveryMode, usesViewOnce } from './audio-delivery.mjs';
 
 const valueAt=(data,path)=>path.split('.').reduce((value,key)=>value?.[key],data);
@@ -405,13 +405,17 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
     if(kind==='wait'){if(config.preMessage)await sendText(connection,currentLead.phone,render(config.preMessage,variables));const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,wait_node_id:node.id}};await db.from('leads').update({status:'waiting_response',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true};}
     if(kind==='delay'){const resumeAt=new Date(Date.now()+delayMilliseconds(config)).toISOString();const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,delay_node_id:node.id,resume_at:resumeAt}};await db.from('leads').update({status:'waiting_delay',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true,resume_at:resumeAt};}
     if(kind==='ai'){const result=await runAi(db,flow,currentLead,connection,node,variables);currentLead=result.lead;variables={...result.variables,kie:{...(result.variables.kie||{}),audios:readyAudios}};}
-    if(kind==='generateLyric'){
+    if(kind==='generateLyric'||kind==='reviseLyric'){
       const context=currentLead.order_context||{};
-      if(currentLead.kie_task_id||context.generation?.lyric_hash)throw new Error('Gerar letra: este pedido já iniciou a geração de música.');
-      const input=lyricInputs(context,config);
+      const isRevision=kind==='reviseLyric';
+      if(!isRevision&&(currentLead.kie_task_id||context.generation?.lyric_hash))throw new Error('Gerar letra: este pedido já iniciou a geração de música.');
+      const input=isRevision?lyricRevisionInputs(context,config):lyricInputs(context,config);
       const key=(await credentialsFor(db,flow.id,flow.owner_id)).gpt||process.env.OPENAI_API_KEY;
-      const lyric=await generateLyric({key,input});
-      const saved=await updateStoryLead(db,currentLead,withGeneratedLyric(context,config.saveTo,lyric));
+      const lyric=await (isRevision?reviseLyric:generateLyric)({key,input});
+      const updatedContext=isRevision
+        ?withRevisedLyric(context,config.saveTo,lyric,{hasKieTask:!!currentLead.kie_task_id})
+        :withGeneratedLyric(context,config.saveTo,lyric);
+      const saved=await updateStoryLead(db,currentLead,updatedContext);
       if(!saved)throw new Error('Não foi possível salvar a letra antes de continuar.');
       currentLead=saved;
       variables=variablesFor(currentLead,{audios:readyAudios});

@@ -12,6 +12,7 @@ const blocks = {
   wait: { label:'Aguardar resposta', icon:'W', tone:'orange', description:'So continua quando o cliente responder', config:{ field:'comprovante', preMessage:'' } },
   storyAgent: { label:'Agente de história', icon:'✎', tone:'purple', description:'Reúne a história do lead e só avança quando ela estiver completa', config:{ saveTo:'historia_musica', preMessage:'' } },
   generateLyric: { label:'Gerar letra da música', icon:'♫', tone:'purple', description:'Combina o nome e a história e salva a letra sem enviá-la ao lead', config:{ honoreeField:'nome_homenageado', storyField:'historia_musica', saveTo:'letra_musica', style:'' } },
+  reviseLyric: { label:'Ajustar letra da música', icon:'♫', tone:'purple', description:'Aplica o pedido de alteração à letra e salva sem mandar mensagem', config:{ lyricField:'', changeField:'alteracao', saveTo:'letra_ajustada' } },
   delay: { label:'Delay estrategico', icon:'T', tone:'orange', description:'Espera um tempo e segue automaticamente', config:{ duration:5, unit:'minutos' } },
   ai: { label:'Bloco de IA', icon:'IA', tone:'green', description:'Analisa dados e comprovantes', config:{ model:'gpt-4.1-mini', prompt:'Responda ao cliente com clareza e cordialidade.', saveTo:'ai.response', autoSend:true, understandImage:true, understandPdf:true, identifyReceipt:true } },
   menu: { label:'Menu', icon:'≡', tone:'purple', description:'Mostra opções e segue conforme a escolha', config:{ message:'Escolha uma opção:', choices:[{label:'Opção 1'},{label:'Opção 2'}], saveTo:'menu.escolha', otherPath:true } },
@@ -72,6 +73,7 @@ function summary(data) {
   if(data.kind==='wait') return `Espera resposta | salva: ${c.field || '-'}`;
   if(data.kind==='storyAgent') return `GPT-6 Luna | salva: ${c.saveTo || 'historia_musica'}`;
   if(data.kind==='generateLyric') return `GPT-6 Luna | salva: ${c.saveTo || 'letra_musica'}`;
+  if(data.kind==='reviseLyric') return `GPT-6 Luna | salva: ${c.saveTo || 'letra_ajustada'}`;
   if(data.kind==='delay') {
     const duration=Number(c.duration)||5;
     const unit=c.unit||'minutos';
@@ -147,7 +149,15 @@ function ConfigModal({ node, credentials, onClose, onSave }) {
       <Field label="Estilo musical (opcional)"><input value={config.style||''} maxLength={100} onChange={e=>set('style',e.target.value)} placeholder="Ex.: sertanejo romântico"/></Field>
       <Field label={credentials.gptConfigured?'Nova chave GPT (opcional)':'Chave GPT (se ainda não cadastrada)'}><input type="password" value={apiKey} onChange={e=>setApiKey(e.target.value)} autoComplete="new-password"/></Field>
     </>}
-  </div><div className={styles.modalFooter}><button className={styles.secondary} onClick={onClose}>Fechar</button><button className={styles.primary} onClick={()=>onSave(config,['ai','messageAgent','storyAgent','generateLyric'].includes(kind)?{gptKey:apiKey}:kind==='kie'?{kieKey:apiKey}:{})}>Salvar configuracao</button></div></section></div>;
+    {kind==='reviseLyric' && <>
+      <p className={styles.note}>Use Aguardar resposta para gravar o pedido em <code>alteracao</code>. O card aplica a mudança à letra inteira e salva a versão revisada sem mandar mensagem.</p>
+      <Field label="Campo da letra (opcional)"><input value={config.lyricField||''} placeholder="Automático: usa a última versão disponível" maxLength={64} onChange={e=>set('lyricField',e.target.value)}/></Field>
+      <Field label="Campo do pedido de alteração"><input value={config.changeField??'alteracao'} placeholder="alteracao" maxLength={64} onChange={e=>set('changeField',e.target.value)}/></Field>
+      <Field label="Campo para salvar a letra ajustada"><input value={config.saveTo??'letra_ajustada'} placeholder="letra_ajustada" maxLength={64} onChange={e=>set('saveTo',e.target.value)}/></Field>
+      <p className={styles.note}>Resultado: <code>{'{flow_data.'+(config.saveTo||'letra_ajustada')+'}'}</code>. Use nomes de campo sem espaços ou acentos. Se o áudio ainda não foi gerado, a Kie recebe a letra ajustada; o card não recria áudio que já existe.</p>
+      <Field label={credentials.gptConfigured?'Nova chave GPT (opcional)':'Chave GPT (se ainda não cadastrada)'}><input type="password" value={apiKey} onChange={e=>setApiKey(e.target.value)} autoComplete="new-password"/></Field>
+    </>}
+  </div><div className={styles.modalFooter}><button className={styles.secondary} onClick={onClose}>Fechar</button><button className={styles.primary} onClick={()=>onSave(config,['ai','messageAgent','storyAgent','generateLyric','reviseLyric'].includes(kind)?{gptKey:apiKey}:kind==='kie'?{kieKey:apiKey}:{})}>Salvar configuracao</button></div></section></div>;
 }
 
 export default function FlowCanvas({ flow }) {
