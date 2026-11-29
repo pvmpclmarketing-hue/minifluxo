@@ -7,6 +7,7 @@ import { createSyncedCaptionBlocks } from '../../lib/lyric-video/sync-lyrics';
 import { appendChatMessage, messagesFor } from './chat-history';
 import { evaluateStory, storyField, STORY_INVITE } from './story-agent.mjs';
 import { generateLyric, lyricInputs, saveWaitReply, withGeneratedLyric } from './lyric-agent.mjs';
+import { assertAudioDeliveryMode, usesViewOnce } from './audio-delivery.mjs';
 
 const valueAt=(data,path)=>path.split('.').reduce((value,key)=>value?.[key],data);
 const asText=value=>value==null?'':typeof value==='string'?value:JSON.stringify(value);
@@ -38,13 +39,14 @@ async function completeLead(db,lead,connection,extra={}){
   return data;
 }
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-async function sendAudioConfirmed(connection,phone,audio,index,total){
-  let lastError;for(let attempt=1;attempt<=3;attempt+=1){try{console.info('[music delivery] sending track',{track:index+1,attempt});const result=await sendAudio(connection,phone,audio,`Música ${index+1} de ${total}`);console.info('[music delivery] track accepted',{track:index+1,attempt});return result;}catch(error){lastError=error;console.error('[music delivery] track failed',{track:index+1,attempt,error:error?.message||String(error)});if(attempt<3)await wait(attempt*1500);}}throw lastError;
+async function sendAudioConfirmed(connection,phone,audio,index,total,viewOnce){
+  let lastError;for(let attempt=1;attempt<=3;attempt+=1){try{console.info('[music delivery] sending track',{track:index+1,attempt});const result=await sendAudio(connection,phone,audio,`Música ${index+1} de ${total}`,{viewOnce});console.info('[music delivery] track accepted',{track:index+1,attempt});return result;}catch(error){lastError=error;console.error('[music delivery] track failed',{track:index+1,attempt,error:error?.message||String(error)});if(attempt<3)await wait(attempt*1500);}}throw lastError;
 }
-async function deliverAudioTracks(db,lead,connection,audios,intro){
+async function deliverAudioTracks(db,lead,connection,audios,intro,viewOnce){
+  assertAudioDeliveryMode(connection,viewOnce);
   const saved=lead.order_context?.delivery||{};let currentLead=lead;let sentIndexes=Array.isArray(saved.sent_indexes)?saved.sent_indexes:[];let introSent=!!saved.intro_sent;let messageIds={...(saved.message_ids||{})};
   if(intro&&!introSent){await sendText(connection,currentLead.phone,intro);introSent=true;currentLead=await saveDeliveryProgress(db,currentLead,connection,audios,{sent_indexes:sentIndexes,intro_sent:introSent,message_ids:messageIds});}
-  const total=Math.min(2,audios.length);for(let index=0;index<total;index+=1){if(sentIndexes.includes(index))continue;const result=await sendAudioConfirmed(connection,currentLead.phone,audios[index],index,total);const messageId=String(result?.messages?.[0]?.id||result?.data?.messages?.[0]?.id||`audio-${index}-${Date.now()}`);messageIds[index]={id:messageId,status:'sent',sent_at:new Date().toISOString()};currentLead=await appendChatMessage(db,currentLead,{id:messageId,direction:'out',type:'audio',url:audios[index],text:`🎵 Música ${index+1} de ${total} enviada`});sentIndexes=[...sentIndexes,index];currentLead=await saveDeliveryProgress(db,currentLead,connection,audios,{sent_indexes:sentIndexes,intro_sent:introSent,message_ids:messageIds});if(index<total-1)await wait(Number(process.env.AUDIO_SEND_INTERVAL_MS||2000));}
+  const total=Math.min(2,audios.length);for(let index=0;index<total;index+=1){if(sentIndexes.includes(index))continue;const result=await sendAudioConfirmed(connection,currentLead.phone,audios[index],index,total,viewOnce);const messageId=String(result?.messages?.[0]?.id||result?.data?.messages?.[0]?.id||`audio-${index}-${Date.now()}`);messageIds[index]={id:messageId,status:'sent',sent_at:new Date().toISOString()};currentLead=await appendChatMessage(db,currentLead,{id:messageId,direction:'out',type:'audio',url:audios[index],text:`🎵 Música ${index+1} de ${total} enviada${viewOnce?' em visualização única':''}`});sentIndexes=[...sentIndexes,index];currentLead=await saveDeliveryProgress(db,currentLead,connection,audios,{sent_indexes:sentIndexes,intro_sent:introSent,message_ids:messageIds});if(index<total-1)await wait(Number(process.env.AUDIO_SEND_INTERVAL_MS||2000));}
   return currentLead;
 }
 
@@ -447,7 +449,7 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
     if(kind==='deliver'||kind==='previewDeliver'){
       if(!readyAudios.length)return {completed:false,reason:kind==='previewDeliver'?'preview_audio_not_ready':'audio_not_ready'};
       const intro=render(config.intro||(kind==='previewDeliver'?'Sua música está pronta! Vou enviar as duas faixas da sua prévia em áudio.':'Sua música está pronta! Vou enviar as duas faixas em áudio.'),variables);
-      currentLead=await deliverAudioTracks(db,currentLead,connection,readyAudios,intro);
+      currentLead=await deliverAudioTracks(db,currentLead,connection,readyAudios,intro,usesViewOnce(kind,config));
       const followingNode=nextNode(nodes,edges,node.id);
       if(!followingNode){
         await completeLead(db,currentLead,connection,{music_url:JSON.stringify(readyAudios.slice(0,2))});

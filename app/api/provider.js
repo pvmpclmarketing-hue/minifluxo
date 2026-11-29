@@ -1,5 +1,6 @@
 import { adminClient } from './supabase';
 import { tokenForConnection, uazCall } from './uazapi';
+import { assertAudioDeliveryMode, uazAudioPayload } from './audio-delivery.mjs';
 
 async function uazMediaFile(mediaUrl,expectedType,label,maxBytes=16*1024*1024){
   const response=await fetch(mediaUrl);if(!response.ok)throw new Error(`Não foi possível baixar a ${label}: ${response.status}`);
@@ -96,14 +97,15 @@ export async function sendPixCopyButton(connection,phone,code,amount){
   // A UazAPI transforma copy: em ação nativa de copiar no WhatsApp.
   return uazSendWithPhoneFallback(connection,phone,'/send/menu',{type:'button',text,choices:[`Copiar código Pix|copy:${code}`],footerText:'Pagamento seguro via Pix'});
 }
-export async function sendAudio(connection,phone,audioUrl,caption=''){
+export async function sendAudio(connection,phone,audioUrl,caption='',{viewOnce=false}={}){
   if(!connection)throw new Error('Conecte um WhatsApp antes de enviar o áudio.');
+  assertAudioDeliveryMode(connection,viewOnce);
   if(connection.provider==='meta')return sendOfficialWhatsApp({messaging_product:'whatsapp',to:phone,type:'audio',audio:{link:audioUrl}});
   // A UazAPI aceita URL HTTPS. Repassar a URL assinada evita transformar
   // vídeos e áudios grandes em JSON base64, que pode ser recusado pelo
   // provedor como payload inválido.
   if(!/^https:\/\//i.test(String(audioUrl)))throw new Error('A URL do áudio precisa ser HTTPS.');
-  return uazSendWithPhoneFallback(connection,phone,'/send/media',{type:'audio',file:audioUrl,text:caption});
+  return uazSendWithPhoneFallback(connection,phone,'/send/media',uazAudioPayload(audioUrl,caption,viewOnce));
 }
 
 export async function sendVoiceNote(connection,phone,audioUrl){
