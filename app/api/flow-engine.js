@@ -600,9 +600,9 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
       const text=render(config.message||'',variables);
       const label=render(config.buttonLabel||'Copiar',variables);
       const copyText=render(config.copyText||'',variables);
-      await sendCopyButton(connection,currentLead.phone,text,label,copyText);
+      const {messageId}=await sendCopyButton(connection,currentLead.phone,text,label,copyText);
       const transcript=[text,`[Botão: ${label} — copia o conteúdo configurado]`].filter(Boolean).join('\n\n');
-      currentLead=await appendChatMessage(db,currentLead,{direction:'out',type:'text',text:transcript});
+      currentLead=await appendChatMessage(db,currentLead,{id:messageId,direction:'out',type:'text',text:transcript});
       variables=variablesFor(currentLead,{audios:readyAudios});
     }
     if(kind==='menu'){const choices=(Array.isArray(config.choices)?config.choices:[]).filter(item=>String(item?.label||'').trim()).slice(0,10);if(!choices.length)throw new Error('Adicione ao menos uma opção ao card Menu.');const text=render(config.message||'Escolha uma opção:',variables);const renderedChoices=choices.map(item=>({...item,label:render(item.label,variables)}));await sendMenu(connection,currentLead.phone,text,renderedChoices);currentLead=await appendChatMessage(db,currentLead,{direction:'out',type:'text',text:`${text}\n\nOpções:\n${renderedChoices.map((item,index)=>`${index+1}. ${item.label}`).join('\n')}`});const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,menu_node_id:node.id}};await db.from('leads').update({status:'waiting_response',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id).eq('owner_id',currentLead.owner_id).eq('connection_id',connection.id);return {waiting:true};}
@@ -614,7 +614,6 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
           const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,wait_node_id:node.id}};
           const {error}=await db.from('leads').update({order_context:context,status:'waiting_response',updated_at:new Date().toISOString()}).eq('id',currentLead.id).eq('owner_id',flow.owner_id).eq('connection_id',connection.id);
           if(error)throw error;
-          await sendText(connection,currentLead.phone,'Pode colar aqui o texto do comprovante de Pix concluído, com o valor e o ID da transação (End-to-End)? Assim consigo reconhecer o comprovante.');
           return {waiting:true,reason:'waiting_pix_receipt'};
         }
         receiptInput='';

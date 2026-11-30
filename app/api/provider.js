@@ -102,7 +102,17 @@ export async function sendCopyButton(connection,phone,text,label,copyText){
   const value=String(copyText||'');
   if(!buttonLabel||!value.trim())throw new Error('Preencha o texto do botão e o conteúdo a copiar.');
   if(connection.provider==='meta')throw new Error('O botão nativo de copiar conteúdo personalizado está disponível somente pela conexão UazAPI. A API Oficial da Meta limita o botão de cópia a modelos específicos de autenticação/oferta.');
-  return uazSendWithPhoneFallback(connection,phone,'/send/menu',{type:'button',text:String(text||''),choices:[`${buttonLabel}|copy:${value}`]});
+  const body=String(text||'').trim();
+  if(!body)throw new Error('Preencha o texto que aparece acima do botão de copiar.');
+  if(/[|\r\n]/.test(buttonLabel)||/[|\r\n]/.test(value))throw new Error('O botão de cópia da UazAPI aceita conteúdo em uma linha, sem o separador |.');
+  const result=await uazSendWithPhoneFallback(connection,phone,'/send/menu',{type:'button',text:body,choices:[`${buttonLabel}|copy:${value}`],async:false});
+  const message=[result?.data?.message,result?.message,result?.data,result].find(item=>item&&typeof item==='object');
+  const status=String(message?.status||result?.status||'').trim().toLowerCase();
+  const messageId=message?.messageid||message?.messageId||message?.key?.id||result?.messageid||result?.messageId;
+  if(result?.success===false||result?.error||message?.error||!messageId||['failed','error','canceled','cancelled','queued','pending'].includes(status)){
+    throw new Error('A UazAPI não confirmou o envio do menu de cópia. O fluxo não avançou para o próximo card.');
+  }
+  return {messageId};
 }
 export async function sendAudio(connection,phone,audioUrl,caption='',{viewOnce=false}={}){
   if(!connection)throw new Error('Conecte um WhatsApp antes de enviar o áudio.');
