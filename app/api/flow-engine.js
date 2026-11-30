@@ -282,6 +282,38 @@ async function sendFlowVoice(db,flow,lead,connection,node){
   return updated;
 }
 
+async function sendFlowPdfs(db,flow,lead,connection,node,variables){
+  const config=node.data?.config||{};
+  const documents=Array.isArray(config.documents)?config.documents.slice(0,5):[];
+  if(!documents.length)throw new Error('Adicione ao menos um PDF neste card antes de salvar o fluxo.');
+  const prefix=`storage://video-inputs/${flow.owner_id}/flow-media/`;
+  const context=lead.order_context||{};
+  const sentIndexes=new Set(context.delivery?.pdfs?.[node.id]?.sent_indexes||[]);
+  let currentLead=lead;
+  for(let index=0;index<documents.length;index++){
+    if(sentIndexes.has(index))continue;
+    const doc=documents[index]||{};
+    const storageUrl=String(doc.url||'').trim();
+    const filename=String(doc.fileName||'documento.pdf').slice(0,180);
+    if(!storageUrl.startsWith(prefix)||!filename.toLowerCase().endsWith('.pdf'))throw new Error('Cada arquivo deve ser um PDF carregado neste fluxo.');
+    const path=storageUrl.slice('storage://video-inputs/'.length);
+    const {data,error}=await db.storage.from('video-inputs').createSignedUrl(path,60*60*12);
+    if(error||!data?.signedUrl)throw error||new Error(`Não foi possível acessar o PDF ${index+1}.`);
+    const caption=render(config.caption||'',variables);
+    const result=await sendMedia(connection,lead.phone,'document',data.signedUrl,caption,filename);
+    const messageId=String(result?.messages?.[0]?.id||result?.data?.messages?.[0]?.id||`pdf-${node.id}-${index}-${Date.now()}`);
+    currentLead=await appendChatMessage(db,currentLead,{id:messageId,direction:'out',type:'document',url:data.signedUrl,text:caption||`📄 ${filename}`,file_name:filename});
+    sentIndexes.add(index);
+    const currentContext=currentLead.order_context||{};
+    const delivery={...(currentContext.delivery||{}),pdfs:{...(currentContext.delivery?.pdfs||{}),[node.id]:{sent_indexes:[...sentIndexes],message_ids:[...(currentContext.delivery?.pdfs?.[node.id]?.message_ids||[]),messageId],sent_at:new Date().toISOString()}}};
+    const flowData=setAt(currentContext.flow_data,config.saveTo||'pdfs',{sent_count:sentIndexes.size,total:documents.length,last_file:filename,sent_at:new Date().toISOString()});
+    const {data:updated,error:updateError}=await db.from('leads').update({order_context:{...currentContext,delivery,flow_data:flowData,flow_execution:null},status:'in_progress',updated_at:new Date().toISOString()}).eq('id',currentLead.id).eq('owner_id',currentLead.owner_id).eq('connection_id',connection.id).select().single();
+    if(updateError)throw updateError;
+    currentLead=updated;
+  }
+  return currentLead;
+}
+
 const storyCheckpoint = lead => lead.order_context?.flow_execution;
 const storyChat = (lead, message) => [...messagesFor(lead),message].slice(-120);
 async function updateStoryLead(db,lead,order_context,status=lead.status){
@@ -635,6 +667,10 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
     }
     if(kind==='voice'){
       currentLead=await sendFlowVoice(db,flow,currentLead,connection,node);
+      variables=variablesFor(currentLead,{audios:readyAudios});
+    }
+    if(kind==='pdfs'){
+      currentLead=await sendFlowPdfs(db,flow,currentLead,connection,node,variables);
       variables=variablesFor(currentLead,{audios:readyAudios});
     }
     if(kind==='deliver'||kind==='previewDeliver'){

@@ -83,9 +83,8 @@ export async function sendMenu(connection,phone,text,choices){
     }
     return sendOfficialWhatsApp({messaging_product:'whatsapp',to:phone,type:'interactive',interactive:{type:'list',body:{text},action:{button:'Ver opções',sections:[{title:'Opções',rows:options.map(option=>({id:option.id,title:option.label.slice(0,24)}))}]}}});
   }
-  // A instância não oficial só possui botões neste conector. Mantemos as
-  // primeiras três escolhas para não alterar fluxos antigos.
-  return uazSendWithPhoneFallback(connection,phone,'/send/menu',{type:'button',text,choices:options.slice(0,3).map(option=>`${option.label}|${option.id}`)});
+  if(options.length<=3)return uazSendWithPhoneFallback(connection,phone,'/send/menu',{type:'button',text,choices:options.map(option=>`${option.label}|${option.id}`)});
+  return uazSendWithPhoneFallback(connection,phone,'/send/menu',{type:'list',text,listButton:'Ver opções',choices:['[Opções]',...options.map(option=>`${option.label.slice(0,24)}|${option.id}`)]});
 }
 export async function sendPixCopyButton(connection,phone,code,amount){
   if(!connection)throw new Error('Conecte um WhatsApp antes de enviar o Pix.');
@@ -115,12 +114,12 @@ export async function sendVoiceNote(connection,phone,audioUrl){
   return uazSendWithPhoneFallback(connection,phone,'/send/media',{type:'ptt',file:audioUrl});
 }
 
-export async function sendMedia(connection,phone,type,mediaUrl,caption=''){
+export async function sendMedia(connection,phone,type,mediaUrl,caption='',filename=''){
   if(!connection)throw new Error('Conecte um WhatsApp antes de enviar a mídia.');
-  if(!['image','video'].includes(type))throw new Error('Tipo de mídia inválido.');
+  if(!['image','video','document'].includes(type))throw new Error('Tipo de mídia inválido.');
   if(connection.provider==='meta'){
-    return sendOfficialWhatsApp({messaging_product:'whatsapp',to:phone,type,[type]:{link:mediaUrl,...(caption?{caption}:{})}});
+    return sendOfficialWhatsApp({messaging_product:'whatsapp',to:phone,type,[type]:{link:mediaUrl,...(caption?{caption}:{}),...(type==='document'&&filename?{filename}:{})}});
   }
   if(!/^https:\/\//i.test(String(mediaUrl)))throw new Error('A URL da mídia precisa ser HTTPS.');
-  return uazSendWithPhoneFallback(connection,phone,'/send/media',{type,file:mediaUrl,text:caption});
+  return uazSendWithPhoneFallback(connection,phone,'/send/media',{type,file:mediaUrl,text:caption,...(type==='document'&&filename?{docName:filename}:{})});
 }
