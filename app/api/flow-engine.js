@@ -1,4 +1,5 @@
 import https from 'https';
+import { recognizePixReceipt } from './pix-receipt.mjs';
 import { createHash, randomUUID } from 'crypto';
 import { decryptSecret, hashSecret } from './connection-secrets';
 import { sendAudio, sendCopyButton, sendMedia, sendMenu, sendPixCopyButton, sendText, sendVoiceNote } from './provider';
@@ -589,7 +590,10 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
   const previewAudios=Array.isArray(lead.order_context?.preview_audios)?lead.order_context.preview_audios.filter(Boolean):[];
   const kieAudios=Array.isArray(lead.order_context?.kie_audios)?lead.order_context.kie_audios.filter(Boolean):[];
   const readyAudios=Array.isArray(audios)&&audios.length?audios.filter(Boolean):(previewAudios.length?previewAudios:kieAudios);
-  let node=startAtId?nodes.find(item=>item.id===startAtId):resumeAfterId?nextNode(nodes,edges,resumeAfterId,resumeHandle):(nodes.find(item=>item.data?.kind==='start')||nodes[0]);if(node?.data?.kind==='start')node=nextNode(nodes,edges,node.id);let currentLead=lead;let variables=variablesFor(currentLead,{audios:readyAudios});
+  const waitingNode=nodes.find(item=>item.id===resumeAfterId);
+  const receiptRetry=waitingNode?.data?.kind==='ai'&&waitingNode.data.config?.identifyReceipt===true&&lead.order_context?.flow_execution?.wait_node_id===resumeAfterId;
+  let receiptInput=receiptRetry||waitingNode?.data?.kind==='wait'?lead.order_context?.last_message:'';
+  let node=startAtId?nodes.find(item=>item.id===startAtId):receiptRetry?waitingNode:resumeAfterId?nextNode(nodes,edges,resumeAfterId,resumeHandle):(nodes.find(item=>item.data?.kind==='start')||nodes[0]);if(node?.data?.kind==='start')node=nextNode(nodes,edges,node.id);let currentLead=lead;let variables=variablesFor(currentLead,{audios:readyAudios});
   for(let steps=0;node&&steps<50;steps+=1){const kind=node.data?.kind;const config=node.data?.config||{};
     if(kind==='message'){const text=render(config.message,variables);if(text){await sendText(connection,currentLead.phone,text);currentLead=await appendChatMessage(db,currentLead,{direction:'out',type:'text',text});variables=variablesFor(currentLead,{audios:readyAudios});}}
     if(kind==='copyButton'){
@@ -604,7 +608,19 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
     if(kind==='menu'){const choices=(Array.isArray(config.choices)?config.choices:[]).filter(item=>String(item?.label||'').trim()).slice(0,10);if(!choices.length)throw new Error('Adicione ao menos uma opção ao card Menu.');const text=render(config.message||'Escolha uma opção:',variables);const renderedChoices=choices.map(item=>({...item,label:render(item.label,variables)}));await sendMenu(connection,currentLead.phone,text,renderedChoices);currentLead=await appendChatMessage(db,currentLead,{direction:'out',type:'text',text:`${text}\n\nOpções:\n${renderedChoices.map((item,index)=>`${index+1}. ${item.label}`).join('\n')}`});const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,menu_node_id:node.id}};await db.from('leads').update({status:'waiting_response',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id).eq('owner_id',currentLead.owner_id).eq('connection_id',connection.id);return {waiting:true};}
     if(kind==='wait'){if(config.preMessage)await sendText(connection,currentLead.phone,render(config.preMessage,variables));const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,wait_node_id:node.id}};await db.from('leads').update({status:'waiting_response',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true};}
     if(kind==='delay'){const resumeAt=new Date(Date.now()+delayMilliseconds(config)).toISOString();const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,delay_node_id:node.id,resume_at:resumeAt}};await db.from('leads').update({status:'waiting_delay',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true,resume_at:resumeAt};}
-    if(kind==='ai'){const result=await runAi(db,flow,currentLead,connection,node,variables);currentLead=result.lead;variables={...result.variables,kie:{...(result.variables.kie||{}),audios:readyAudios}};}
+    if(kind==='ai'){
+      if(config.identifyReceipt===true){
+        if(!recognizePixReceipt(receiptInput)){
+          const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,wait_node_id:node.id}};
+          const {error}=await db.from('leads').update({order_context:context,status:'waiting_response',updated_at:new Date().toISOString()}).eq('id',currentLead.id).eq('owner_id',flow.owner_id).eq('connection_id',connection.id);
+          if(error)throw error;
+          await sendText(connection,currentLead.phone,'Pode colar aqui o texto do comprovante de Pix concluído, com o valor e o ID da transação (End-to-End)? Assim consigo reconhecer o comprovante.');
+          return {waiting:true,reason:'waiting_pix_receipt'};
+        }
+        receiptInput='';
+      }
+      const result=await runAi(db,flow,currentLead,connection,node,variables);currentLead=result.lead;variables={...result.variables,kie:{...(result.variables.kie||{}),audios:readyAudios}};
+    }
     if(kind==='generateLyric'||kind==='reviseLyric'){
       const context=currentLead.order_context||{};
       const isRevision=kind==='reviseLyric';
