@@ -1,7 +1,7 @@
 import https from 'https';
 import { createHash, randomUUID } from 'crypto';
 import { decryptSecret, hashSecret } from './connection-secrets';
-import { sendAudio, sendMedia, sendMenu, sendPixCopyButton, sendText, sendVoiceNote } from './provider';
+import { sendAudio, sendCopyButton, sendMedia, sendMenu, sendPixCopyButton, sendText, sendVoiceNote } from './provider';
 import { dispatchRemotionRender } from '../../lib/remotion/dispatch';
 import { createSyncedCaptionBlocks } from '../../lib/lyric-video/sync-lyrics';
 import { appendChatMessage, messagesFor } from './chat-history';
@@ -592,6 +592,15 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
   let node=startAtId?nodes.find(item=>item.id===startAtId):resumeAfterId?nextNode(nodes,edges,resumeAfterId,resumeHandle):(nodes.find(item=>item.data?.kind==='start')||nodes[0]);if(node?.data?.kind==='start')node=nextNode(nodes,edges,node.id);let currentLead=lead;let variables=variablesFor(currentLead,{audios:readyAudios});
   for(let steps=0;node&&steps<50;steps+=1){const kind=node.data?.kind;const config=node.data?.config||{};
     if(kind==='message'){const text=render(config.message,variables);if(text){await sendText(connection,currentLead.phone,text);currentLead=await appendChatMessage(db,currentLead,{direction:'out',type:'text',text});variables=variablesFor(currentLead,{audios:readyAudios});}}
+    if(kind==='copyButton'){
+      const text=render(config.message||'',variables);
+      const label=render(config.buttonLabel||'Copiar',variables);
+      const copyText=render(config.copyText||'',variables);
+      await sendCopyButton(connection,currentLead.phone,text,label,copyText);
+      const transcript=[text,`[Botão: ${label} — copia o conteúdo configurado]`].filter(Boolean).join('\n\n');
+      currentLead=await appendChatMessage(db,currentLead,{direction:'out',type:'text',text:transcript});
+      variables=variablesFor(currentLead,{audios:readyAudios});
+    }
     if(kind==='menu'){const choices=(Array.isArray(config.choices)?config.choices:[]).filter(item=>String(item?.label||'').trim()).slice(0,10);if(!choices.length)throw new Error('Adicione ao menos uma opção ao card Menu.');const text=render(config.message||'Escolha uma opção:',variables);const renderedChoices=choices.map(item=>({...item,label:render(item.label,variables)}));await sendMenu(connection,currentLead.phone,text,renderedChoices);currentLead=await appendChatMessage(db,currentLead,{direction:'out',type:'text',text:`${text}\n\nOpções:\n${renderedChoices.map((item,index)=>`${index+1}. ${item.label}`).join('\n')}`});const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,menu_node_id:node.id}};await db.from('leads').update({status:'waiting_response',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id).eq('owner_id',currentLead.owner_id).eq('connection_id',connection.id);return {waiting:true};}
     if(kind==='wait'){if(config.preMessage)await sendText(connection,currentLead.phone,render(config.preMessage,variables));const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,wait_node_id:node.id}};await db.from('leads').update({status:'waiting_response',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true};}
     if(kind==='delay'){const resumeAt=new Date(Date.now()+delayMilliseconds(config)).toISOString();const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,delay_node_id:node.id,resume_at:resumeAt}};await db.from('leads').update({status:'waiting_delay',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true,resume_at:resumeAt};}

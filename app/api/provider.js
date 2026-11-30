@@ -96,6 +96,14 @@ export async function sendPixCopyButton(connection,phone,code,amount){
   // A UazAPI transforma copy: em ação nativa de copiar no WhatsApp.
   return uazSendWithPhoneFallback(connection,phone,'/send/menu',{type:'button',text,choices:[`Copiar código Pix|copy:${code}`],footerText:'Pagamento seguro via Pix'});
 }
+export async function sendCopyButton(connection,phone,text,label,copyText){
+  if(!connection)throw new Error('Conecte um WhatsApp antes de enviar o botão de cópia.');
+  const buttonLabel=String(label||'Copiar').trim().slice(0,20);
+  const value=String(copyText||'');
+  if(!buttonLabel||!value.trim())throw new Error('Preencha o texto do botão e o conteúdo a copiar.');
+  if(connection.provider==='meta')throw new Error('O botão nativo de copiar conteúdo personalizado está disponível somente pela conexão UazAPI. A API Oficial da Meta limita o botão de cópia a modelos específicos de autenticação/oferta.');
+  return uazSendWithPhoneFallback(connection,phone,'/send/menu',{type:'button',text:String(text||''),choices:[`${buttonLabel}|copy:${value}`]});
+}
 export async function sendAudio(connection,phone,audioUrl,caption='',{viewOnce=false}={}){
   if(!connection)throw new Error('Conecte um WhatsApp antes de enviar o áudio.');
   assertAudioDeliveryMode(connection,viewOnce);
