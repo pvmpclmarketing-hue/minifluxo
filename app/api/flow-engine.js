@@ -1,6 +1,6 @@
 import https from 'https';
 import { recognizePixReceipt } from './pix-receipt.mjs';
-import { readPixReceiptAttachment } from './pix-receipt-media.mjs';
+import { containsReceiptPixKey, readPixReceiptAttachment } from './pix-receipt-media.mjs';
 import { createHash, randomUUID } from 'crypto';
 import { decryptSecret, hashSecret } from './connection-secrets';
 import { sendAudio, sendCopyButton, sendMedia, sendMenu, sendPixCopyButton, sendText, sendVoiceNote } from './provider';
@@ -625,6 +625,7 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
     if(kind==='wait'){if(config.preMessage)await sendText(connection,currentLead.phone,render(config.preMessage,variables));const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,wait_node_id:node.id}};await db.from('leads').update({status:'waiting_response',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true};}
     if(kind==='delay'){const resumeAt=new Date(Date.now()+delayMilliseconds(config)).toISOString();const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,delay_node_id:node.id,resume_at:resumeAt}};await db.from('leads').update({status:'waiting_delay',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true,resume_at:resumeAt};}
     if(kind==='ai'){
+      const expectedPixKey=config.identifyReceipt===true?String(config.receiptPixKey||'').trim():'';
       if(config.identifyReceipt===true){
         if(receiptAttachment){
           try{
@@ -634,20 +635,34 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
             });
           }catch{receiptInput='';console.warn('[pix receipt] media extraction failed',{lead_id:currentLead.id});}
         }
-        if(!recognizePixReceipt(receiptInput)){
+        const recognized=expectedPixKey
+          ? Boolean(receiptAttachment && containsReceiptPixKey(receiptInput,expectedPixKey))
+          : recognizePixReceipt(receiptInput);
+        if(!recognized){
           const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,wait_node_id:node.id}};
           const {error}=await db.from('leads').update({order_context:context,status:'waiting_response',updated_at:new Date().toISOString()}).eq('id',currentLead.id).eq('owner_id',flow.owner_id).eq('connection_id',connection.id);
           if(error)throw error;
-          if(receiptAttachment)await sendText(connection,currentLead.phone,'Não consegui reconhecer um comprovante de Pix concluído nesse arquivo. Pode enviar uma foto nítida, um PDF legível ou colar o texto com o valor, o status e o ID End-to-End?');
+          if(receiptAttachment||expectedPixKey&&(receiptRetry||receiptInput))await sendText(connection,currentLead.phone,expectedPixKey
+            ?'Não encontrei a chave Pix esperada. Envie uma foto nítida ou um PDF com a chave visível, por favor.'
+            :'Não consegui reconhecer um comprovante de Pix concluído nesse arquivo. Pode enviar uma foto nítida, um PDF legível ou colar o texto com o valor, o status e o ID End-to-End?');
           return {waiting:true,reason:'waiting_pix_receipt'};
         }
-        if(receiptAttachment){
+        if(expectedPixKey){
+          const context=currentLead.order_context||{};
+          const flowData=setAt(context.flow_data,config.saveTo,{pix_key_found:true});
+          const saved=await updateLeadSnapshot(db,currentLead,{order_context:{...context,flow_data:flowData}});
+          if(!saved)throw new Error('O estado da conversa mudou durante a leitura da chave Pix.');
+          currentLead=saved;
+          variables=variablesFor(currentLead,{audios:readyAudios});
+        }else if(receiptAttachment){
           currentLead={...currentLead,order_context:{...(currentLead.order_context||{}),last_message:receiptInput}};
           variables=variablesFor(currentLead,{audios:readyAudios});
         }
         receiptInput='';
       }
-      const result=await runAi(db,flow,currentLead,connection,node,variables);currentLead=result.lead;variables={...result.variables,kie:{...(result.variables.kie||{}),audios:readyAudios}};
+      if(!expectedPixKey){
+        const result=await runAi(db,flow,currentLead,connection,node,variables);currentLead=result.lead;variables={...result.variables,kie:{...(result.variables.kie||{}),audios:readyAudios}};
+      }
     }
     if(kind==='generateLyric'||kind==='reviseLyric'){
       const context=currentLead.order_context||{};

@@ -3,7 +3,7 @@ import { adminClient } from '../../supabase';
 import { hashSecret } from '../../connection-secrets';
 import { executeFlow, receiveStoryMessage, resolveMenuChoice } from '../../flow-engine';
 import { uazConnectionState } from '../../uazapi';
-import { uazReceiptAttachment } from '../../pix-receipt-media.mjs';
+import { receiptNodeForAttachment, uazReceiptAttachment } from '../../pix-receipt-media.mjs';
 import { updateLeadSnapshot } from '../../payment-dispatch.mjs';
 
 const digits=value=>String(value||'').replace(/\D/g,'');
@@ -76,8 +76,7 @@ export async function POST(request){
       const {data:flow,error:flowError}=await db.from('flows').select('*').eq('id',execution.flow_id)
         .eq('owner_id',exactWaiting.owner_id).eq('status','active').maybeSingle();
       if(flowError)throw flowError;
-      const receiptNode=(Array.isArray(flow?.nodes)?flow.nodes:[]).find(node=>node.id===execution.wait_node_id
-        && node.data?.kind==='ai' && node.data.config?.identifyReceipt===true);
+      const receiptNode=receiptNodeForAttachment(flow,execution.wait_node_id);
       if(receiptNode){
         if(!verifiedInstance||event!=='messages'||ownMessage||interactiveReply){
           return NextResponse.json({received:true,ignored:true,reason:'unverified_receipt_attachment'});
@@ -86,7 +85,8 @@ export async function POST(request){
         const lead=await updateLeadSnapshot(db,exactWaiting,{status:'in_progress',order_context:context});
         if(!lead)return NextResponse.json({received:true,ignored:true,reason:'response_already_claimed'});
         try{
-          const result=await executeFlow({db,flow,lead,connection,resumeAfterId:receiptNode.id,receiptAttachment:attachment});
+          const result=await executeFlow({db,flow,lead,connection,resumeAfterId:execution.wait_node_id,receiptAttachment:attachment});
+          console.info('[pix receipt] attachment handled',{lead_id:lead.id,result:result.reason||'advanced'});
           return NextResponse.json({received:true,resumed:true,result});
         }catch(error){
           // If extraction or the AI failed before changing this snapshot,
