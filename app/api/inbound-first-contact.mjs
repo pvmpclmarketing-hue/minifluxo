@@ -2,6 +2,12 @@ const PN=/^([1-9]\d{9,14})@s\.whatsapp\.net$/i;
 const LID=/^[1-9]\d{5,19}@lid$/i;
 const ID=/^[\w:-]{1,180}$/;
 
+// An array passed directly to PostgREST .contains() is serialized as a
+// PostgreSQL array literal. The flows.nodes column is JSONB, not an array.
+export function inboundFlowFilter(connectionId) {
+  return JSON.stringify([{data:{kind:'start',config:{inboundConnectionId:connectionId}}}]);
+}
+
 export function firstContactCandidate(body) {
   const data=body.data||body;
   const message=data.message||data.data?.message||{};

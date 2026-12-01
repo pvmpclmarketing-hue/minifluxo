@@ -5,7 +5,7 @@ import { executeFlow, receiveStoryMessage, resolveMenuChoice } from '../../flow-
 import { uazCall, uazConnectionState } from '../../uazapi';
 import { receiptNodeForAttachment, uazReceiptAttachment } from '../../pix-receipt-media.mjs';
 import { updateLeadSnapshot } from '../../payment-dispatch.mjs';
-import { firstContactCandidate, firstContactOrderKey, firstContactPhoneVariants, isFirstCustomerMessage } from '../../inbound-first-contact.mjs';
+import { firstContactCandidate, firstContactOrderKey, firstContactPhoneVariants, inboundFlowFilter, isFirstCustomerMessage } from '../../inbound-first-contact.mjs';
 
 const digits=value=>String(value||'').replace(/\D/g,'');
 const sameWhatsApp=(left,right)=>{const a=digits(left),b=digits(right);return Boolean(a&&b&&(a===b||(a.length>=8&&b.length>=8&&a.slice(-8)===b.slice(-8))));};
@@ -106,7 +106,7 @@ export async function POST(request){
     const candidate=firstContactCandidate(body);
     if(!candidate||candidate.quoted)return NextResponse.json({received:true,ignored:true,reason:'not_new_inbound'});
     const {data:configured,error:flowError}=await db.from('flows').select('*').eq('owner_id',connection.owner_id)
-      .eq('status','active').contains('nodes',[{data:{kind:'start',config:{inboundConnectionId:connection.id}}}]).limit(2);
+      .eq('status','active').contains('nodes',inboundFlowFilter(connection.id)).limit(2);
     if(flowError)throw flowError;
     if(configured?.length!==1)return NextResponse.json({received:true,ignored:true,reason:'inbound_flow_not_configured'});
     const flow=configured[0];

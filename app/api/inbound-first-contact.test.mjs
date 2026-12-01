@@ -1,10 +1,22 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {firstContactCandidate,firstContactOrderKey,firstContactPhoneVariants,isFirstCustomerMessage} from './inbound-first-contact.mjs';
+import {firstContactCandidate,firstContactOrderKey,firstContactPhoneVariants,inboundFlowFilter,isFirstCustomerMessage} from './inbound-first-contact.mjs';
+import {createClient} from '@supabase/supabase-js';
 
 const chatid='5521999991234@s.whatsapp.net';
 const candidate=firstContactCandidate({message:{id:'instance:ID',chatid}});
 const inbound={id:'instance:ID',chatid,fromMe:false,messageTimestamp:1000};
+
+test('sends valid JSONB to PostgREST, not a PostgreSQL array literal',async()=>{
+  const db=createClient('https://test.example.org','example-key',{global:{fetch:async request=>{
+    const raw=new URL(request).searchParams.get('nodes');
+    assert.equal(raw.slice(0,3),'cs.');
+    assert.deepEqual(JSON.parse(raw.slice(3)),[{data:{kind:'start',config:{inboundConnectionId:'connection'}}}]);
+    return Response.json([]);
+  }}});
+  const {error}=await db.from('flows').select('id').contains('nodes',inboundFlowFilter('connection'));
+  assert.equal(error,null);
+});
 
 test('starts only on the provider-verified first direct inbound message',()=>{
   assert.equal(isFirstCustomerMessage({messages:[inbound]},candidate),true);
