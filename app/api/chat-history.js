@@ -1,3 +1,5 @@
+import { updateLeadSnapshot } from './payment-dispatch.mjs';
+
 const MAX_MESSAGES=120;
 
 export function messagesFor(lead){
@@ -10,11 +12,17 @@ export function messagesFor(lead){
 }
 
 export async function appendChatMessage(db,lead,message){
-  const current=messagesFor(lead);
   const entry={id:message.id||`${Date.now()}-${Math.random().toString(36).slice(2,8)}`,direction:message.direction==='in'?'in':'out',type:message.type||'text',text:String(message.text||''),...(message.url?{url:String(message.url)}:{}),created_at:message.created_at||new Date().toISOString()};
-  if(current.some(item=>item.id===entry.id))return lead;
-  const order_context={...(lead.order_context||{}),chat_messages:[...current,entry].slice(-MAX_MESSAGES),...(entry.direction==='in'?{last_message:entry.text}:{})};
-  const {data,error}=await db.from('leads').update({order_context,updated_at:new Date().toISOString()}).eq('id',lead.id).eq('owner_id',lead.owner_id).select().single();
-  if(error)throw error;
-  return data;
+  let snapshot=lead;
+  for(let attempt=0;attempt<6;attempt++){
+    const current=messagesFor(snapshot);
+    if(current.some(item=>item.id===entry.id))return snapshot;
+    const order_context={...(snapshot.order_context||{}),chat_messages:[...current,entry].slice(-MAX_MESSAGES),...(entry.direction==='in'?{last_message:entry.text}:{})};
+    const updated=await updateLeadSnapshot(db,snapshot,{order_context});
+    if(updated)return updated;
+    const {data,error}=await db.from('leads').select('*').eq('id',lead.id).eq('owner_id',lead.owner_id).single();
+    if(error)throw error;
+    snapshot=data;
+  }
+  throw new Error('Não foi possível registrar a mensagem sem sobrescrever o estado do pedido.');
 }

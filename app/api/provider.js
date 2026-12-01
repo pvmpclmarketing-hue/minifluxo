@@ -19,10 +19,10 @@ function uazPhoneCandidates(phone){
   if(/^55\d{10}$/.test(normalized))return [normalized,`${normalized.slice(0,4)}9${normalized.slice(4)}`];
   return [normalized];
 }
-async function uazSendWithPhoneFallback(connection,phone,path,payload){
+async function uazSendWithPhoneFallback(connection,phone,path,payload,options){
   const token=await tokenForConnection(adminClient(),connection);let lastError;
   for(const candidate of uazPhoneCandidates(phone)){
-    try{return await uazCall(token,path,{...payload,number:candidate});}
+    try{return await uazCall(token,path,{...payload,number:candidate},options);}
     catch(error){
       lastError=error;
       const unavailable=/not on whatsapp|nao esta no whatsapp|não está no whatsapp/i.test(String(error?.message||''));
@@ -59,10 +59,10 @@ async function sendOfficialWhatsApp(payload){
   return response.json();
 }
 
-export async function sendText(connection,phone,text){
+export async function sendText(connection,phone,text,options){
   if(!connection)throw new Error('Conecte um WhatsApp antes de iniciar atendimentos.');
   if(connection.provider==='meta')return sendOfficialWhatsApp({messaging_product:'whatsapp',to:phone,type:'text',text:{body:text}});
-  return uazSendWithPhoneFallback(connection,phone,'/send/text',{text});
+  return uazSendWithPhoneFallback(connection,phone,'/send/text',{text},options);
 }
 export async function sendTemplate(connection,phone,name='flow',languageCode='en',bodyParameters=[]){
   if(!connection)throw new Error('Conecte um WhatsApp antes de enviar o template.');

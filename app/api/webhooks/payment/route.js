@@ -5,6 +5,7 @@ import { executeFlow } from '../../flow-engine';
 import { resolveSiteDispatchConnection, resolveSiteFlowConfig } from '../../site-connection';
 import { appendChatMessage } from '../../chat-history';
 import { paymentTemplate } from '../../whatsapp-templates';
+import { paymentStartInProgress, updateLeadSnapshot } from '../../payment-dispatch.mjs';
 
 function urlsFrom(value, result = new Set()) {
   if (!value) return result;
@@ -92,6 +93,7 @@ export async function POST(request) {
       sourceOrderId: orderId,
       idempotency_key: body.idempotency_key || `payment:${orderId}`,
       fulfillment_mode: mode,
+      payment_dispatch_flow_id: flowId,
       preview_audios: audios,
       preview_task_id: body.preview?.task_id || body.preview?.taskId || body.kie_task_id || null,
     };
@@ -103,7 +105,8 @@ export async function POST(request) {
     let promotedFromRemarketing = false;
     stage = 'idempotency_check';
     if (orderContext.sourceOrderId) {
-      const { data: existing } = await db.from('leads').select('id,status,source,kie_task_id,music_url,order_context').eq('owner_id', flow.owner_id).eq('external_order_id', orderContext.sourceOrderId).maybeSingle();
+      const { data: existing, error: lookupError } = await db.from('leads').select('*').eq('owner_id', flow.owner_id).eq('external_order_id', orderContext.sourceOrderId).maybeSingle();
+      if (lookupError) throw lookupError;
       if (existing) {
         const execution = existing.order_context?.flow_execution || {};
         // Remarketing representa somente um Pix ainda não pago. Assim que o
@@ -127,16 +130,19 @@ export async function POST(request) {
           leadValues.order_context = { ...(existing.order_context || {}), ...orderContext, paid: true, flow_execution: { flow_id: flow.id, ...(execution.payment_node_id ? { payment_node_id: execution.payment_node_id } : { kie_node_id: execution.kie_node_id }) } };
         }
         const isWaiting = Boolean(execution.wait_node_id || execution.delay_node_id || execution.kie_node_id || (execution.payment_node_id && !resumeAfterId));
-        const retryable = !existing.kie_task_id && !isWaiting && ['new', 'in_progress', 'generating', 'failed', 'error'].includes(existing.status);
+        const retryable = !existing.kie_task_id && !isWaiting && !paymentStartInProgress(existing) && ['new', 'in_progress', 'failed', 'error'].includes(existing.status);
         // Um lead de remarketing existe antes da compra. O pagamento original
         // precisa convertê-lo para o fluxo de entrega, mesmo que ele esteja
         // aguardando uma resposta no menu de remarketing; tratá-lo como
         // duplicado deixa uma venda confirmada sem música e sem disparo.
         if (!pendingRemarketing && !resumeAfterId && !retryable) return NextResponse.json({ received: true, duplicate: true, execution_id: existing.id, status: existing.status });
-        const values = pendingRemarketing ? { ...leadValues, source: 'payment' } : leadValues;
-        const { data, error } = await db.from('leads').update(values).eq('id', existing.id).select().single();
-        if (error) throw error;
-        lead = data;
+        const values = { ...leadValues, order_context: { ...(existing.order_context || {}), ...leadValues.order_context }, ...(pendingRemarketing ? { source: 'payment' } : {}) };
+        lead = await updateLeadSnapshot(db, existing, values);
+        if (!lead) {
+          // Return a retryable response: a concurrent remarketing/chat update
+          // may have won without processing the paid event.
+          return NextResponse.json({ error: 'Estado do pedido mudou; tente novamente.' }, { status: 409 });
+        }
       }
     }
     stage = 'create_lead';

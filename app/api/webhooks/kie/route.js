@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 import { adminClient } from '../../supabase';
 import { hashSecret } from '../../connection-secrets';
-import { executeFlow, finishRevisedMusic } from '../../flow-engine';
+import { executeFlow, finishRevisedMusic, recoverKieGeneration } from '../../flow-engine';
+import { updateLeadSnapshot } from '../../payment-dispatch.mjs';
 import { revisedKieResult } from '../../revised-music.mjs';
 
 function audioUrls(value, found = new Set()) {
@@ -64,14 +65,17 @@ export async function POST(request) {
     if (urls.length < 2) return NextResponse.json({ received: true, waiting: true, reason: 'two_audio_urls_required' });
 
     const execution = lead.order_context?.flow_execution;
-    if (!execution?.flow_id || !execution.kie_node_id || !lead.owner_id || !lead.connection_id) return NextResponse.json({ received: true, ignored: true, reason: 'invalid_execution_scope' });
+    if (!lead.owner_id || !lead.connection_id) return NextResponse.json({ received: true, ignored: true, reason: 'invalid_execution_scope' });
+    if (!execution?.flow_id || !execution.kie_node_id) {
+      const result = await recoverKieGeneration({db,lead});
+      return NextResponse.json({received:true,...result});
+    }
     const { data: flow } = await db.from('flows').select('*').eq('id', execution.flow_id).eq('owner_id', lead.owner_id).eq('status', 'active').maybeSingle();
     const { data: connection } = await db.from('connections').select('*').eq('id', lead.connection_id).eq('owner_id', lead.owner_id).eq('status', 'connected').maybeSingle();
     if (!flow || !connection) return NextResponse.json({ received: true, ignored: true, reason: 'flow_or_connection_unavailable' });
 
     // Claim this exact task before sending anything: callbacks repeated by Kie cannot duplicate or cross-deliver audio.
-    const { data: claimed, error: claimError } = await db.from('leads').update({ status: 'delivering', order_context: { ...(lead.order_context || {}), kie_audios: urls }, updated_at: new Date().toISOString() }).eq('id', lead.id).eq('owner_id', lead.owner_id).eq('connection_id', connection.id).eq('kie_task_id', taskId).eq('status', 'generating').select().maybeSingle();
-    if (claimError) throw claimError;
+    const claimed = await updateLeadSnapshot(db,lead,{status:'delivering',order_context:{...(lead.order_context||{}),kie_audios:urls}});
     if (!claimed) return NextResponse.json({ received: true, already_processed: true });
     claimedLead = claimed;
     const result = await executeFlow({ db, flow, lead: claimed, connection, resumeAfterId: execution.kie_node_id, audios: urls });

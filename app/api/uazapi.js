@@ -2,7 +2,7 @@ import { encryptSecret, decryptSecret, hashSecret } from './connection-secrets';
 
 const baseUrl=()=>String(process.env.UAZAPI_URL||'').replace(/\/$/,'');
 const pause=milliseconds=>new Promise(resolve=>setTimeout(resolve,milliseconds));
-async function call(path,options){
+async function call(path,options,{retryAmbiguous=true}={}){
   if(!baseUrl())throw new Error('UAZAPI_URL não configurada na Vercel.');
   // A UazAPI pode responder 500 enquanto o socket recém-reconectado ainda é
   // sincronizado com o WhatsApp. Repetir somente estes erros transitórios evita
@@ -18,7 +18,7 @@ async function call(path,options){
     }catch(error){
       lastError=error;
       const transient=/^UazAPI: 5\d\d\b/.test(String(error?.message||''))||error?.name==='TypeError';
-      if(!transient||attempt===4)throw error;
+      if(!retryAmbiguous||!transient||attempt===4)throw error;
     }
     await pause(1000*2**attempt);
   }
@@ -121,6 +121,6 @@ export async function tokenForConnection(db,connection){
   if(error)throw error;
   return created.token;
 }
-export async function uazCall(token,path,body){return call(path,{method:'POST',headers:{token,'Content-Type':'application/json'},body:JSON.stringify(body)});}
+export async function uazCall(token,path,body,options){return call(path,{method:'POST',headers:{token,'Content-Type':'application/json'},body:JSON.stringify(body)},options);}
 export async function disconnectUazInstance(db,connection){return uazCall(await tokenForConnection(db,connection),'/instance/disconnect',{});}
 export async function uazGet(token,path){return call(path,{headers:{token}});}

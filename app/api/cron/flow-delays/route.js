@@ -393,9 +393,9 @@ export async function POST(request) {
       const claim = db.from('leads').update({
         connection_id: connection.id,
         provider: connection.provider,
-        order_context: { ...context, flow_execution: { flow_id: flow.id, recovered_unstarted_payment_at: new Date().toISOString() } },
+        order_context: { ...context, payment_dispatch_flow_id: flow.id, recovered_unstarted_payment_at: new Date().toISOString() },
         updated_at: new Date().toISOString(),
-      }).eq('id', item.id).eq('owner_id', item.owner_id).eq('status', 'in_progress').is('kie_task_id', null);
+      }).eq('id', item.id).eq('owner_id', item.owner_id).eq('status', 'in_progress').eq('updated_at', item.updated_at).is('kie_task_id', null);
       const { data: claimed } = await claim.select().maybeSingle();
       if (!claimed) continue;
       if (connection.provider === 'meta') {

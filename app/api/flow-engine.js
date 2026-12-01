@@ -9,6 +9,8 @@ import { appendChatMessage, messagesFor } from './chat-history';
 import { evaluateStory, storyField, STORY_INVITE } from './story-agent.mjs';
 import { flowField, generateLyric, lyricInputs, lyricRevisionInputs, reviseLyric, saveWaitReply, withGeneratedLyric, withRevisedLyric } from './lyric-agent.mjs';
 import { assertAudioDeliveryMode, usesViewOnce } from './audio-delivery.mjs';
+import { claimPaidMessage, isPaidSiteMusic, uniqueOriginalKieNode, updateLeadSnapshot } from './payment-dispatch.mjs';
+import { resolveSiteFlowConfig } from './site-connection';
 import { asaasPixReference, createSiteAsaasPix, hasVerifiedAsaasPayment, parsePixCents } from './asaas-flow-pix.mjs';
 import { buildRevisedMusicPayload, pollRevisedKieTask, readyRevisedTracks, requestRevisedKieTask, revisedLyrics, revisionRequestMatches } from './revised-music.mjs';
 
@@ -190,7 +192,7 @@ async function startKie(db,flow,lead,node,variables){
   // do pedido imutável para esta geração e elimina uma corrida entre webhook,
   // cron e uma nova compra feita pelo mesmo telefone.
   const lyricHash=createHash('sha256').update(prompt).digest('hex');
-  const claimedContext={...orderContext,generation:{...(orderContext.generation||{}),source_order_id:sourceOrderId,lyric_hash:lyricHash,requested_at:new Date().toISOString()},flow_execution:{flow_id:flow.id,kie_node_id:node.id}};
+  const claimedContext={...orderContext,generation:{...(orderContext.generation||{}),source_order_id:sourceOrderId,flow_id:flow.id,kie_node_id:node.id,lyric_hash:lyricHash,requested_at:new Date().toISOString()},flow_execution:{flow_id:flow.id,kie_node_id:node.id}};
   const {data:claimed,error:claimError}=await db.from('leads').update({status:'generating',order_context:claimedContext,updated_at:new Date().toISOString()}).eq('id',lead.id).eq('owner_id',lead.owner_id).eq('external_order_id',sourceOrderId).eq('status','in_progress').is('kie_task_id',null).select().maybeSingle();
   if(claimError)throw claimError;
   if(!claimed)return {waitingKie:true,reason:'generation_already_claimed'};
@@ -595,7 +597,19 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
   let receiptInput=receiptRetry||waitingNode?.data?.kind==='wait'?lead.order_context?.last_message:'';
   let node=startAtId?nodes.find(item=>item.id===startAtId):receiptRetry?waitingNode:resumeAfterId?nextNode(nodes,edges,resumeAfterId,resumeHandle):(nodes.find(item=>item.data?.kind==='start')||nodes[0]);if(node?.data?.kind==='start')node=nextNode(nodes,edges,node.id);let currentLead=lead;let variables=variablesFor(currentLead,{audios:readyAudios});
   for(let steps=0;node&&steps<50;steps+=1){const kind=node.data?.kind;const config=node.data?.config||{};
-    if(kind==='message'){const text=render(config.message,variables);if(text){await sendText(connection,currentLead.phone,text);currentLead=await appendChatMessage(db,currentLead,{direction:'out',type:'text',text});variables=variablesFor(currentLead,{audios:readyAudios});}}
+    if(kind==='message'){
+      const text=render(config.message,variables);
+      if(text){
+        const claim=await claimPaidMessage(db,currentLead,flow.id,node.id);
+        if(claim.stop)return {completed:false,reason:'order_advanced_concurrently'};
+        currentLead=claim.lead;
+        if(claim.send){
+          await sendText(connection,currentLead.phone,text,{retryAmbiguous:!isPaidSiteMusic(currentLead)});
+          currentLead=await appendChatMessage(db,currentLead,{direction:'out',type:'text',text});
+        }
+        variables=variablesFor(currentLead,{audios:readyAudios});
+      }
+    }
     if(kind==='copyButton'){
       const text=render(config.message||'',variables);
       const label=render(config.buttonLabel||'Copiar',variables);
@@ -737,15 +751,40 @@ async function latestKieAudios(db,flow,lead){
 
 export async function recoverKieGeneration({db,lead}){
   if(lead.status!=='generating')return {waiting:true,reason:'not_generating'};
-  const execution=lead.order_context?.flow_execution;
+  let execution=lead.order_context?.flow_execution;
   if(execution?.revised_music_node_id)return recoverRevisedMusic(db,lead);
-  if(!execution?.flow_id||!execution.kie_node_id)return {waiting:true,reason:'invalid_execution'};
+  if(!lead.kie_task_id)return {waiting:true,reason:'missing_task_id'};
+  const generation=lead.order_context?.generation;
+  if((!execution?.flow_id||!execution.kie_node_id) && isPaidSiteMusic(lead)
+    && generation?.source_order_id===lead.external_order_id && generation.flow_id && generation.kie_node_id){
+    execution={flow_id:generation.flow_id,kie_node_id:generation.kie_node_id};
+  }
+  const orphaned=!execution?.flow_id||!execution.kie_node_id;
+  if(orphaned){
+    if(!isPaidSiteMusic(lead)||lead.order_context?.revised_music)return {waiting:true,reason:'invalid_execution'};
+    const context=lead.order_context;
+    const config=(!execution?.flow_id&&!context.payment_dispatch_flow_id)
+      ? await resolveSiteFlowConfig(db,{ownerId:lead.owner_id,connectionId:lead.connection_id,flowField:'payment_generation_flow_id'})
+      : null;
+    const flowId=execution?.flow_id||context.payment_dispatch_flow_id||config?.payment_generation_flow_id;
+    if(!flowId)return {waiting:true,reason:'orphan_flow_unknown'};
+    execution={flow_id:flowId};
+  }
   const [{data:flow},{data:connection}]=await Promise.all([
     db.from('flows').select('*').eq('id',execution.flow_id).eq('owner_id',lead.owner_id).eq('status','active').maybeSingle(),
     db.from('connections').select('*').eq('id',lead.connection_id).eq('owner_id',lead.owner_id).eq('status','connected').maybeSingle()
   ]);
   if(!flow||!connection)return {waiting:true,reason:'flow_or_connection_unavailable'};
+  if(orphaned){
+    const kieNodeId=uniqueOriginalKieNode(flow);
+    if(!kieNodeId){
+      console.warn('[kie recovery] orphan checkpoint has no unambiguous Kie card',{lead_id:lead.id,flow_id:flow.id});
+      return {waiting:true,reason:'orphan_kie_node_ambiguous'};
+    }
+    execution={...execution,kie_node_id:kieNodeId};
+  }
   const task=await latestKieTask(db,flow,lead);const audios=task.audios;
+  if(orphaned&&(task.status.toUpperCase()!=='SUCCESS'||audios.length!==2))return {waiting:true,reason:'orphan_audio_not_ready'};
   console.info('[kie recovery] task checked',{lead_id:lead.id,task_id:lead.kie_task_id,audio_count:audios.length});
   if(audios.length<2){
     const recovery=lead.order_context?.kie_recovery||{};
@@ -797,7 +836,7 @@ export async function recoverKieGeneration({db,lead}){
     }
     return {waiting:true,reason:'kie_not_ready'};
   }
-  const {data:claimed,error}=await db.from('leads').update({status:'delivering',order_context:{...(lead.order_context||{}),kie_audios:audios},updated_at:new Date().toISOString()}).eq('id',lead.id).eq('owner_id',lead.owner_id).eq('connection_id',connection.id).eq('status','generating').select().maybeSingle();if(error)throw error;if(!claimed)return {waiting:true,reason:'already_claimed'};
+  const claimed=await updateLeadSnapshot(db,lead,{status:'delivering',order_context:{...(lead.order_context||{}),flow_execution:execution,kie_audios:audios}});if(!claimed)return {waiting:true,reason:'already_claimed'};
   try{return await executeFlow({db,flow,lead:claimed,connection,resumeAfterId:execution.kie_node_id,audios});}
   catch(error){await db.from('leads').update({status:'delivery_failed',updated_at:new Date().toISOString()}).eq('id',claimed.id).eq('owner_id',claimed.owner_id).eq('connection_id',connection.id).eq('status','delivering');throw error;}
 }
