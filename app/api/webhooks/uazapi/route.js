@@ -2,9 +2,10 @@ import { NextResponse } from 'next/server';
 import { adminClient } from '../../supabase';
 import { hashSecret } from '../../connection-secrets';
 import { executeFlow, receiveStoryMessage, resolveMenuChoice } from '../../flow-engine';
-import { uazConnectionState } from '../../uazapi';
+import { uazCall, uazConnectionState } from '../../uazapi';
 import { receiptNodeForAttachment, uazReceiptAttachment } from '../../pix-receipt-media.mjs';
 import { updateLeadSnapshot } from '../../payment-dispatch.mjs';
+import { firstContactCandidate, firstContactOrderKey, firstContactPhoneVariants, isFirstCustomerMessage } from '../../inbound-first-contact.mjs';
 
 const digits=value=>String(value||'').replace(/\D/g,'');
 const sameWhatsApp=(left,right)=>{const a=digits(left),b=digits(right);return Boolean(a&&b&&(a===b||(a.length>=8&&b.length>=8&&a.slice(-8)===b.slice(-8))));};
@@ -98,8 +99,40 @@ export async function POST(request){
     }
     if(existing){const context={...(existing.order_context||{}),last_message:text};const execution=context.flow_execution||{};const {data:flow}=await db.from('flows').select('*').eq('id',execution.flow_id).eq('owner_id',existing.owner_id).maybeSingle();let resumeAfterId=execution.wait_node_id;let resumeHandle=null;if(execution.menu_node_id&&flow){const menuNode=(Array.isArray(flow.nodes)?flow.nodes:[]).find(node=>node.id===execution.menu_node_id);const choice=resolveMenuChoice(menuNode,text);if(choice.sourceHandle==='other'){console.info('[uazapi webhook] menu not recognized',{lead_id:existing.id,received:text.slice(0,60)});return NextResponse.json({received:true,ignored:true,reason:'menu_choice_not_recognized'});}const keys=choice.saveTo.split('.');const flowData={...(context.flow_data||{})};let cursor=flowData;keys.forEach((key,index)=>{if(index===keys.length-1)cursor[key]=choice.selection;else {cursor[key]={...(cursor[key]||{})};cursor=cursor[key];}});context.flow_data=flowData;resumeAfterId=execution.menu_node_id;resumeHandle=choice.sourceHandle;}const values={order_context:context,status:'in_progress',updated_at:new Date().toISOString()};if(name)values.name=name;const {data:lead,error:updateError}=await db.from('leads').update(values).eq('id',existing.id).eq('owner_id',existing.owner_id).eq('connection_id',connection.id).eq('status','waiting_response').select().maybeSingle();if(updateError)throw updateError;if(!lead)return NextResponse.json({received:true,ignored:true,reason:'response_already_claimed'});if(flow?.status==='active'){const result=await executeFlow({db,flow,lead,connection,resumeAfterId,resumeHandle});console.info('[uazapi webhook] flow resumed',{lead_id:lead.id,menu:!!execution.menu_node_id,handle:resumeHandle,result});return NextResponse.json({received:true,resumed:true,menu:!!execution.menu_node_id,result});}console.warn('[uazapi webhook] flow unavailable',{lead_id:lead.id,flow_id:execution.flow_id||null});return NextResponse.json({received:true,ignored:true,reason:'flow_unavailable'});}
     if(ownedContacts.length){if(name)await db.from('leads').update({name,updated_at:new Date().toISOString()}).eq('id',ownedContacts[0].id).eq('owner_id',connection.owner_id);return NextResponse.json({received:true,ignored:true,reason:'contact_already_in_history'});}
-    // Respostas de fluxos em espera continuam sendo tratadas acima. Este gatilho
-    // deixou de iniciar fluxos novos pela primeira mensagem recebida.
-    return NextResponse.json({received:true,ignored:true,reason:'inbound_start_disabled'});
+    // All existing conversations and pending flow replies take priority.
+    if(!verifiedInstance||event!=='messages'||ownMessage||interactiveReply||connection.status!=='connected'){
+      return NextResponse.json({received:true,ignored:true,reason:'not_new_inbound'});
+    }
+    const candidate=firstContactCandidate(body);
+    if(!candidate||candidate.quoted)return NextResponse.json({received:true,ignored:true,reason:'not_new_inbound'});
+    const {data:configured,error:flowError}=await db.from('flows').select('*').eq('owner_id',connection.owner_id)
+      .eq('status','active').contains('nodes',[{data:{kind:'start',config:{inboundConnectionId:connection.id}}}]).limit(2);
+    if(flowError)throw flowError;
+    if(configured?.length!==1)return NextResponse.json({received:true,ignored:true,reason:'inbound_flow_not_configured'});
+    const flow=configured[0];
+    const history=await uazCall(token,'/message/find',{chatid:candidate.chatid,limit:25},{retryAmbiguous:false});
+    if(!isFirstCustomerMessage(history,candidate)){
+      return NextResponse.json({received:true,ignored:true,reason:'not_first_customer_message'});
+    }
+    // Look across this account, including purchases sent on a different
+    // connection or stored before a number rotation.
+    const {data:known,error:knownError}=await db.from('leads').select('id').eq('owner_id',connection.owner_id)
+      .in('phone',firstContactPhoneVariants(candidate.phone)).limit(1);
+    if(knownError)throw knownError;
+    if(known?.length)return NextResponse.json({received:true,ignored:true,reason:'known_contact'});
+    const at=new Date().toISOString();
+    const order_context={last_message:String(text||'').slice(0,4000),
+      inbound_entry:{flow_id:flow.id,received_at:at},
+      chat_messages:[{id:candidate.id,direction:'in',type:'text',text:String(text||'').slice(0,4000)||'[Mensagem recebida]',created_at:at}]};
+    const {data:started,error:startError}=await db.from('leads').insert({
+      owner_id:connection.owner_id,connection_id:connection.id,provider:'uazapi',source:'manual',
+      phone:candidate.phone,name:name||'Cliente',status:'in_progress',
+      external_order_id:firstContactOrderKey(connection.id,candidate.phone),order_context,
+    }).select().single();
+    if(startError?.code==='23505')return NextResponse.json({received:true,ignored:true,reason:'inbound_already_started'});
+    if(startError)throw startError;
+    const result=await executeFlow({db,flow,lead:started,connection});
+    console.info('[inbound entry] flow started',{lead_id:started.id,flow_id:flow.id,completed:result.completed??false});
+    return NextResponse.json({received:true,started:true,result});
   }catch(error){console.error('[uazapi webhook] failed',{error:error?.message||JSON.stringify(error)});return NextResponse.json({error:error.message||'Falha ao processar a mensagem.'},{status:500});}
 }
