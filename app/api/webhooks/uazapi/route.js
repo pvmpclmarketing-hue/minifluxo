@@ -3,6 +3,8 @@ import { adminClient } from '../../supabase';
 import { hashSecret } from '../../connection-secrets';
 import { executeFlow, receiveStoryMessage, resolveMenuChoice } from '../../flow-engine';
 import { uazConnectionState } from '../../uazapi';
+import { uazReceiptAttachment } from '../../pix-receipt-media.mjs';
+import { updateLeadSnapshot } from '../../payment-dispatch.mjs';
 
 const digits=value=>String(value||'').replace(/\D/g,'');
 const sameWhatsApp=(left,right)=>{const a=digits(left),b=digits(right);return Boolean(a&&b&&(a===b||(a.length>=8&&b.length>=8&&a.slice(-8)===b.slice(-8))));};
@@ -65,6 +67,35 @@ export async function POST(request){
     // execução ativa inequivocamente correspondente a esta conexão.
     const fallbackWaiting=waitingContacts.filter(item=>item.owner_id===connection.owner_id&&sameWhatsApp(item.phone,phone)&&(item.order_context?.flow_execution?.wait_node_id||item.order_context?.flow_execution?.menu_node_id));
     const existing=exactWaiting|| (fallbackWaiting.length===1?fallbackWaiting[0]:null);
+    const attachment=uazReceiptAttachment(body);
+    if(attachment&&ownedContacts.some(item=>attachment.id&&item.order_context?.receipt_attachment_id===attachment.id)){
+      return NextResponse.json({received:true,ignored:true,reason:'duplicate_receipt_attachment'});
+    }
+    if(attachment&&exactWaiting){
+      const execution=exactWaiting.order_context?.flow_execution||{};
+      const {data:flow,error:flowError}=await db.from('flows').select('*').eq('id',execution.flow_id)
+        .eq('owner_id',exactWaiting.owner_id).eq('status','active').maybeSingle();
+      if(flowError)throw flowError;
+      const receiptNode=(Array.isArray(flow?.nodes)?flow.nodes:[]).find(node=>node.id===execution.wait_node_id
+        && node.data?.kind==='ai' && node.data.config?.identifyReceipt===true);
+      if(receiptNode){
+        if(!verifiedInstance||event!=='messages'||ownMessage||interactiveReply){
+          return NextResponse.json({received:true,ignored:true,reason:'unverified_receipt_attachment'});
+        }
+        const context={...(exactWaiting.order_context||{}),last_message:'',receipt_attachment_id:attachment.id};
+        const lead=await updateLeadSnapshot(db,exactWaiting,{status:'in_progress',order_context:context});
+        if(!lead)return NextResponse.json({received:true,ignored:true,reason:'response_already_claimed'});
+        try{
+          const result=await executeFlow({db,flow,lead,connection,resumeAfterId:receiptNode.id,receiptAttachment:attachment});
+          return NextResponse.json({received:true,resumed:true,result});
+        }catch(error){
+          // If extraction or the AI failed before changing this snapshot,
+          // restore the wait. Never rewind a flow that already advanced.
+          await updateLeadSnapshot(db,lead,{status:'waiting_response'});
+          throw error;
+        }
+      }
+    }
     if(existing){const context={...(existing.order_context||{}),last_message:text};const execution=context.flow_execution||{};const {data:flow}=await db.from('flows').select('*').eq('id',execution.flow_id).eq('owner_id',existing.owner_id).maybeSingle();let resumeAfterId=execution.wait_node_id;let resumeHandle=null;if(execution.menu_node_id&&flow){const menuNode=(Array.isArray(flow.nodes)?flow.nodes:[]).find(node=>node.id===execution.menu_node_id);const choice=resolveMenuChoice(menuNode,text);if(choice.sourceHandle==='other'){console.info('[uazapi webhook] menu not recognized',{lead_id:existing.id,received:text.slice(0,60)});return NextResponse.json({received:true,ignored:true,reason:'menu_choice_not_recognized'});}const keys=choice.saveTo.split('.');const flowData={...(context.flow_data||{})};let cursor=flowData;keys.forEach((key,index)=>{if(index===keys.length-1)cursor[key]=choice.selection;else {cursor[key]={...(cursor[key]||{})};cursor=cursor[key];}});context.flow_data=flowData;resumeAfterId=execution.menu_node_id;resumeHandle=choice.sourceHandle;}const values={order_context:context,status:'in_progress',updated_at:new Date().toISOString()};if(name)values.name=name;const {data:lead,error:updateError}=await db.from('leads').update(values).eq('id',existing.id).eq('owner_id',existing.owner_id).eq('connection_id',connection.id).eq('status','waiting_response').select().maybeSingle();if(updateError)throw updateError;if(!lead)return NextResponse.json({received:true,ignored:true,reason:'response_already_claimed'});if(flow?.status==='active'){const result=await executeFlow({db,flow,lead,connection,resumeAfterId,resumeHandle});console.info('[uazapi webhook] flow resumed',{lead_id:lead.id,menu:!!execution.menu_node_id,handle:resumeHandle,result});return NextResponse.json({received:true,resumed:true,menu:!!execution.menu_node_id,result});}console.warn('[uazapi webhook] flow unavailable',{lead_id:lead.id,flow_id:execution.flow_id||null});return NextResponse.json({received:true,ignored:true,reason:'flow_unavailable'});}
     if(ownedContacts.length){if(name)await db.from('leads').update({name,updated_at:new Date().toISOString()}).eq('id',ownedContacts[0].id).eq('owner_id',connection.owner_id);return NextResponse.json({received:true,ignored:true,reason:'contact_already_in_history'});}
     // Respostas de fluxos em espera continuam sendo tratadas acima. Este gatilho

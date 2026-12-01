@@ -1,5 +1,6 @@
 import https from 'https';
 import { recognizePixReceipt } from './pix-receipt.mjs';
+import { readPixReceiptAttachment } from './pix-receipt-media.mjs';
 import { createHash, randomUUID } from 'crypto';
 import { decryptSecret, hashSecret } from './connection-secrets';
 import { sendAudio, sendCopyButton, sendMedia, sendMenu, sendPixCopyButton, sendText, sendVoiceNote } from './provider';
@@ -11,6 +12,7 @@ import { flowField, generateLyric, lyricInputs, lyricRevisionInputs, reviseLyric
 import { assertAudioDeliveryMode, usesViewOnce } from './audio-delivery.mjs';
 import { claimPaidMessage, isPaidSiteMusic, uniqueOriginalKieNode, updateLeadSnapshot } from './payment-dispatch.mjs';
 import { resolveSiteFlowConfig } from './site-connection';
+import { uazCall, tokenForConnection } from './uazapi';
 import { asaasPixReference, createSiteAsaasPix, hasVerifiedAsaasPayment, parsePixCents } from './asaas-flow-pix.mjs';
 import { buildRevisedMusicPayload, pollRevisedKieTask, readyRevisedTracks, requestRevisedKieTask, revisedLyrics, revisionRequestMatches } from './revised-music.mjs';
 
@@ -571,7 +573,7 @@ export async function receiveStoryMessage({db,lead,connection,text,messageId,mes
   return {waiting:true,reason:'story_collecting'};
 }
 
-export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,resumeHandle=null,startAtId=null,audios=[]}){
+export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,resumeHandle=null,startAtId=null,audios=[],receiptAttachment=null}){
   assertExecutionScope(flow,lead,connection);
   if(lead.status==='timed_out')return {completed:false,reason:'execution_timed_out'};
   const nodes=Array.isArray(flow.nodes)?flow.nodes:[];const edges=Array.isArray(flow.edges)?flow.edges:[];if(!nodes.length)return {completed:false,reason:'empty_flow'};
@@ -624,11 +626,24 @@ export async function executeFlow({db,flow,lead,connection,resumeAfterId=null,re
     if(kind==='delay'){const resumeAt=new Date(Date.now()+delayMilliseconds(config)).toISOString();const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,delay_node_id:node.id,resume_at:resumeAt}};await db.from('leads').update({status:'waiting_delay',order_context:context,updated_at:new Date().toISOString()}).eq('id',currentLead.id);return {waiting:true,resume_at:resumeAt};}
     if(kind==='ai'){
       if(config.identifyReceipt===true){
+        if(receiptAttachment){
+          try{
+            const key=(await credentialsFor(db,flow.id,flow.owner_id)).gpt||process.env.OPENAI_API_KEY;
+            receiptInput=await readPixReceiptAttachment({attachment:receiptAttachment,config,key,
+              download:async id=>uazCall(await tokenForConnection(db,connection),'/message/download',{id,return_base64:true,return_link:false},{retryAmbiguous:false}),
+            });
+          }catch{receiptInput='';console.warn('[pix receipt] media extraction failed',{lead_id:currentLead.id});}
+        }
         if(!recognizePixReceipt(receiptInput)){
           const context={...(currentLead.order_context||{}),flow_execution:{flow_id:flow.id,wait_node_id:node.id}};
           const {error}=await db.from('leads').update({order_context:context,status:'waiting_response',updated_at:new Date().toISOString()}).eq('id',currentLead.id).eq('owner_id',flow.owner_id).eq('connection_id',connection.id);
           if(error)throw error;
+          if(receiptAttachment)await sendText(connection,currentLead.phone,'Não consegui reconhecer um comprovante de Pix concluído nesse arquivo. Pode enviar uma foto nítida, um PDF legível ou colar o texto com o valor, o status e o ID End-to-End?');
           return {waiting:true,reason:'waiting_pix_receipt'};
+        }
+        if(receiptAttachment){
+          currentLead={...currentLead,order_context:{...(currentLead.order_context||{}),last_message:receiptInput}};
+          variables=variablesFor(currentLead,{audios:readyAudios});
         }
         receiptInput='';
       }
